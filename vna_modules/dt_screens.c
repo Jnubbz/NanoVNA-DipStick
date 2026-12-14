@@ -169,9 +169,10 @@ static void soft_keys(const dt_model_t *m) {
   for (int pos = 0; pos < n; pos++) {
     int x, w, k = key_index(n, pos);
     key_geometry(m, pos, &x, &w);
-    bool main = (k == n - 1);
+    bool main = (k == n - 1) && !m->key_plain_last;
     // Every key is drawn as a button (filled, outlined, a gap between keys) so it
     // reads as one in every theme; the main action is filled with the accent color
+    // (unless it is a switch that is off, like PAIR: lit, it would look on)
     int bx = x + 2, bw = w - 4, by = DT_KEYS_Y + 4, bh = DT_KEYS_H - 7;
     if (main) dt_rect(bx, by, bw, bh, T->accent);
     else { dt_rect(bx, by, bw, bh, T->panel); dt_frame(bx, by, bw, bh, 1, T->border); }
@@ -1186,6 +1187,7 @@ static void build_cable(const dt_model_t *m) {
 // Help: paragraphs of m->note, split at '\n'
 //------------------------------------------------------------------------------
 uint8_t dt_help_clipped;     // the last help page lost text: a paragraph too long for the buffer, or more than a page
+uint8_t dt_msg_clipped;      // a PORT 2 screen's message ran past its space (into a chart or the keys)
 
 static void build_help(const dt_model_t *m) {
   int y = DT_STATUS_H + 14;
@@ -1314,6 +1316,413 @@ static void build_coaxt(const dt_model_t *m) {
   soft_keys(m);
 }
 
+#ifdef DT_2PORT
+//------------------------------------------------------------------------------
+// PORT 2 tests: Choke Check, Balun Check, Loss / Gain, Filter Check and the set-up
+//------------------------------------------------------------------------------
+static dt_color_t tp_color(uint8_t c) { return c == 1 ? T->good : c == 2 ? T->warn : c == 3 ? T->muted : T->text; }
+
+// x on a log frequency scale from f0 to f1 across [x0, x0 + w)
+static int logx(float f, float f0, float f1, int x0, int w) {
+  if (!(f0 > 0) || !(f1 > f0)) return x0;
+  if (!(f >= f0)) f = f0;                             // also NaN
+  if (f > f1) f = f1;
+  return x0 + (int)(logf(f / f0) / logf(f1 / f0) * (w - 1) + 0.5f);
+}
+
+// Two ports, drawn as boxes, joined (step 0), apart (1) or with a part between (2)
+static void tp_ports(int step) {
+  int y = 14, h = 30, w = 86, x1 = 30, x2 = DT_W - 30 - w;
+  dt_frame(x1, y, w, h, 2, T->accent); dt_text(x1 + w / 2, y + (h - dt_font_bodyb.height) / 2, &dt_font_bodyb, T->accent_text, DT_CENTER, "PORT 1");
+  dt_frame(x2, y, w, h, 2, T->accent); dt_text(x2 + w / 2, y + (h - dt_font_bodyb.height) / 2, &dt_font_bodyb, T->accent_text, DT_CENTER, "PORT 2");
+  int a = x1 + w / 2, b = x2 + w / 2, ly = y + h + 24, t = 3;
+  dt_vline(a - 1, y + h, ly - y - h, t, T->strong);
+  dt_vline(b - 1, y + h, ly - y - h, t, T->strong);
+  if (step == 0) {
+    dt_hline(a - 1, ly - 1, b - a + t, t, T->strong);
+    dt_text(DT_W / 2, ly - 20, &dt_font_small, T->muted, DT_CENTER, "joined");
+  } else if (step == 1) {
+    dt_hline(a - 1, ly - 1, DT_W / 2 - 24 - a, t, T->strong);
+    dt_hline(DT_W / 2 + 24, ly - 1, b - DT_W / 2 - 24 + t, t, T->strong);
+    dt_rect(DT_W / 2 - 30, ly - 5, 8, 10, T->strong);   // the clip ends, apart
+    dt_rect(DT_W / 2 + 22, ly - 5, 8, 10, T->strong);
+    dt_text(DT_W / 2, ly - 20, &dt_font_small, T->muted, DT_CENTER, "apart");
+  } else {
+    dt_hline(a - 1, ly - 1, DT_W / 2 - 34 - a, t, T->strong);
+    dt_hline(DT_W / 2 + 34, ly - 1, b - DT_W / 2 - 34 + t, t, T->strong);
+    dt_frame(DT_W / 2 - 34, ly - 11, 68, 22, 2, T->good);
+    dt_text(DT_W / 2, ly - 9, &dt_font_small, T->good, DT_CENTER, "the part");
+  }
+}
+
+// Before any two-port test: the set-up, explained
+static void build_tp_first(const dt_model_t *m) {
+  int y = DT_STATUS_H + 12;
+  dt_text(18, y, &dt_font_title, T->strong, DT_LEFT, "Set up PORT 2");
+  y += 44;
+  y += wrap(18, y, DT_W - 36, &dt_font_body, T->para, m->tp_msg ? m->tp_msg : "", 18) + 14;
+  static const char *const steps[3] = {"Join PORT 1 to PORT 2 with your leads", "Take them apart", "Measure your part"};
+  for (int i = 0; i < 3; i++, y += 34) {
+    char n[2] = {(char)('1' + i), 0};
+    dt_frame(18, y + 4, 24, 24, 2, T->accent);
+    dt_text(30, y + 7, &dt_font_bodyb, T->accent_text, DT_CENTER, dt_strdup(n));
+    dt_text(54, y + 7, &dt_font_body, T->text, DT_LEFT, steps[i]);
+  }
+  y += 12;
+  wrap(18, y, DT_W - 36, &dt_font_body, T->muted, "Done once, it is kept when you switch off. Redo it when you change leads. Press SET UP to start.", 18);
+}
+
+// Hero: caption, big number and unit, verdict, stars and a note under the verdict
+static void tp_hero(const dt_model_t *m) {
+  int y = DT_STATUS_H, h = DT_TP_HERO_H;
+  highlight(y, h, T->accent);
+  dt_text(18, y + 8, &dt_font_small, T->muted, DT_LEFT, m->tp_head ? m->tp_head : "");
+  if (!m->tp_have) { dt_text(18, y + 40, &dt_font_big, T->muted, DT_LEFT, "Measuring..."); return; }
+  const char *num = m->tp_big ? m->tp_big : "";
+  int w = dt_text_width(&dt_font_huge, num);
+  dt_text(14, y + 4, &dt_font_huge, T->strong, DT_LEFT, num);
+  if (m->tp_unit && m->tp_unit[0]) dt_text(14 + w + 6, y + 50, &dt_font_big, T->text, DT_LEFT, m->tp_unit);
+  if (m->tp_tag) dt_text(DT_W - 14, y + 22, &dt_font_big, tp_color(m->tp_tag_c), DT_RIGHT, m->tp_tag);
+  if (m->tp_stars) rating(DT_W - 14, y + 52, 14, m->tp_stars);
+  if (m->tp_sub) dt_text(DT_W - 14, y + 76, &dt_font_small, T->muted, DT_RIGHT, m->tp_sub);
+}
+
+// Choke Check chart: |Z| from 100 ohm to 100 kohm (log) against 1 to 60 MHz (log)
+#define CK_X 12
+#define CK_Y 282
+#define CK_W 296
+#define CK_H (128 + DT_KEYS_Y - 444)                         // the F V2's taller screen: 24 more lines
+static int ck_y(float z) {
+  if (!(z > 100)) z = 100;                            // also NaN
+  if (z > 100000) z = 100000;
+  return CK_Y + CK_H - 1 - (int)(log10f(z / 100) * (CK_H - 1) / 3);
+}
+// Band cells: two columns, top to bottom, from y0. ohm: the value gets " ohm" in the bold font
+// (Choke Check); else it is drawn as given in the plain one (the bold font has capitals only).
+static int tp_cells(const dt_model_t *m, int y0, bool ohm) {
+  int rows = (m->tp_n + 1) / 2;
+  for (int k = 0; k < m->tp_n; k++) {
+    int x = (k / rows) * (DT_W / 2), y = y0 + (k % rows) * DT_CHOKE_CELL_H, w = DT_W / 2;
+    bool sel = k == m->tp_sel;
+    if (sel) { dt_rect(x, y, w, DT_CHOKE_CELL_H - 1, T->panel); dt_rect(x, y, 4, DT_CHOKE_CELL_H - 1, T->accent); }
+    dt_hline(x, y + DT_CHOKE_CELL_H - 1, w, 1, T->rule);
+    int ty = y + (DT_CHOKE_CELL_H - dt_font_body.height) / 2;
+    dt_text(x + 14, ty, &dt_font_body, sel ? T->accent_text : T->muted, DT_LEFT, m->tp_l[k] ? m->tp_l[k] : "");
+    if (m->tp_v[k] && ohm) {
+      char b[16], *p = b;
+      p = cat(p, m->tp_v[k]); cat(p, " " OHM);
+      dt_text(x + w - 12, ty, &dt_font_bodyb, tp_color(m->tp_c[k]), DT_RIGHT, dt_strdup(b));
+    } else if (m->tp_v[k]) dt_text(x + w - 12, ty, &dt_font_body, tp_color(m->tp_c[k]), DT_RIGHT, m->tp_v[k]);
+    else dt_text(x + w - 12, ty, &dt_font_body, T->muted, DT_RIGHT, "-");
+  }
+  dt_vline(DT_W / 2, y0, rows * DT_CHOKE_CELL_H, 1, T->rule);
+  return y0 + rows * DT_CHOKE_CELL_H;
+}
+// A PORT 2 screen's message, from y to y_end (flagged for the simulator if it doesn't fit)
+static void tp_msg_at(const dt_model_t *m, int y, int y_end) {
+  if (!m->tp_msg) return;
+  if (y + 15 * wrap_lines(DT_W - 36, &dt_font_small, m->tp_msg) > y_end) dt_msg_clipped = 1;
+  wrap(18, y, DT_W - 36, &dt_font_small, m->tp_msg_warn ? T->warn : T->para, m->tp_msg, 15);
+}
+static void build_choke(const dt_model_t *m) {
+  tp_hero(m);
+  int y = tp_cells(m, DT_CHOKE_CELL_Y, true) + 4;
+  tp_msg_at(m, y, CK_Y - 1);
+  // Chart
+  float f0 = m->f0, f1 = m->f1;
+  dt_frame(CK_X, CK_Y, CK_W, CK_H, 1, T->border);
+  static const float tick[6] = {1.9e6f, 3.6e6f, 7.1e6f, 14.2e6f, 28.5e6f, 50.5e6f};
+  static const char *const tick_txt[6] = {"1.8", "3.5", "7", "14", "28", "50"};
+  for (int i = 0; i < 6; i++) {
+    int x = logx(tick[i], f0, f1, CK_X, CK_W);
+    dt_vline(x, CK_Y + 1, CK_H - 2, 1, T->rule);
+    dt_text(x, CK_Y + CK_H + 2, &dt_font_small, T->muted, DT_CENTER, tick_txt[i]);
+  }
+  dt_hline(CK_X, ck_y(1000), CK_W, 1, T->rule);
+  dt_hline(CK_X, ck_y(10000), CK_W, 1, T->rule);
+  dt_hdash(CK_X, ck_y(5000), CK_W, 1, 4, 3, T->two_line);
+  dt_text(CK_X + 4, ck_y(10000) + 2, &dt_font_small, T->muted, DT_LEFT, "10k");
+  dt_text(CK_X + CK_W - 4, ck_y(5000) + 2, &dt_font_small, T->two_line, DT_RIGHT, "5k");
+  dt_text(CK_X + 4, ck_y(1000) + 2, &dt_font_small, T->muted, DT_LEFT, "1k");
+  dt_text(CK_X + 4, ck_y(100) - 16, &dt_font_small, T->muted, DT_LEFT, OHM);
+  dt_text(CK_X, CK_Y + CK_H + 2, &dt_font_small, T->muted, DT_LEFT, "MHz");
+  if (m->chart_n >= 2) {
+    int n = m->chart_n;
+    bool lim = false;
+    for (int i = 0; i < n; i++) if (m->cb[i] > 0) { lim = true; break; }
+    if (lim) {                                         // the setup's limit: thin, muted
+      for (int i = 0; i < n; i++) { dt_pts[2 * i] = CK_X + i * (CK_W - 1) / (n - 1); dt_pts[2 * i + 1] = ck_y(m->cb[i]); }
+      dt_polyline(dt_pts, n, 1, T->muted);
+    }
+    if (m->tp_hold) {                                   // HOLD: the earlier choke, thin
+      for (int i = 0; i < n; i++) { dt_pts[2 * i] = CK_X + i * (CK_W - 1) / (n - 1); dt_pts[2 * i + 1] = ck_y(expf(m->tp_hold[i] * 0.0023025851f)); }
+      dt_polyline(dt_pts, n, 1, T->text);
+    }
+    if (m->curve_n >= 2) {                              // the resistive part R
+      int k = 0;
+      for (int i = 0; i < m->curve_n; i++) {
+        if (!(m->curve[i] > 0)) continue;
+        dt_pts[2 * k] = CK_X + i * (CK_W - 1) / (m->curve_n - 1); dt_pts[2 * k + 1] = ck_y(m->curve[i]); k++;
+      }
+      if (k >= 2) dt_polyline(dt_pts, k, 1, T->good);
+    }
+    for (int i = 0; i < n; i++) { dt_pts[2 * i] = CK_X + i * (CK_W - 1) / (n - 1); dt_pts[2 * i + 1] = ck_y(m->ca[i]); }
+    dt_polyline(dt_pts, n, 2, T->trace_color);
+    // legend, top right inside the frame
+    int lx = CK_X + CK_W - 98, ly = CK_Y + 4;
+    dt_rect(lx, ly + 6, 12, 3, T->trace_color); dt_text(lx + 16, ly, &dt_font_small, T->trace_color, DT_LEFT, "|Z|");
+    dt_rect(lx + 42, ly + 6, 12, 2, T->good); dt_text(lx + 58, ly, &dt_font_small, T->good, DT_LEFT, "R");
+    if (m->tp_hold) { dt_rect(lx + 70, ly + 6, 10, 1, T->text); dt_text(lx + 82, ly, &dt_font_small, T->text, DT_LEFT, "was"); }
+  }
+  if (m->tp_have) dt_vline(logx(m->mk_f, f0, f1, CK_X, CK_W) - 1, CK_Y, CK_H, 2, T->strong);
+}
+
+// Balun Check before it can measure: PORT 1 needs a calibration on HF, made with the leads on
+static void build_balun_nocal(const dt_model_t *m) {
+  int y = DT_STATUS_H + 12;
+  dt_text(18, y, &dt_font_title, T->strong, DT_LEFT, "Calibrate PORT 1");
+  y += 44;
+  y += wrap(18, y, DT_W - 36, &dt_font_body, T->para,
+            "Balun Check reads the impedance on PORT 1 too, so it needs PORT 1 calibrated on HF: Calibrate, HF ALL. With your clip leads on:", 18) + 14;
+  static const char *const steps[3] = {"OPEN: the clips apart", "SHORT: PORT 1's clips together", "LOAD: PORT 1's clips on PORT 2's"};
+  for (int i = 0; i < 3; i++, y += 34) {
+    char n[2] = {(char)('1' + i), 0};
+    dt_frame(18, y + 4, 24, 24, 2, T->accent);
+    dt_text(30, y + 7, &dt_font_bodyb, T->accent_text, DT_CENTER, dt_strdup(n));
+    dt_text(54, y + 7, &dt_font_body, T->text, DT_LEFT, steps[i]);
+  }
+  y += 12;
+  wrap(18, y, DT_W - 36, &dt_font_body, T->muted, "PORT 2 makes a good 50 " OHM " LOAD. Antenna Check uses the same calibration. Press CALIBRATE to start.", 18);
+}
+
+// Balun Check: hero (the picked band's loss), the ratio row, band cells, a message, and the ratio across HF
+#define BL_X 12
+#define BL_W 296
+#define BL_CHART_Y (DT_BALUN_CELL_Y + 5 * DT_CHOKE_CELL_H + 38)
+#define BL_CHART_H (DT_KEYS_Y - 22 - BL_CHART_Y)
+static int bl_y(float r) {                          // ratio 1:1 to 64:1, log
+  if (!(r > 1)) r = 1;                              // also NaN
+  if (r > 64) r = 64;
+  return BL_CHART_Y + BL_CHART_H - 2 - (int)(logf(r) * (BL_CHART_H - 4) / 4.1588831f);   // ln 64
+}
+static void build_balun(const dt_model_t *m) {
+  tp_hero(m);
+  int y = DT_STATUS_H + DT_TP_HERO_H;
+  if (m->tp_have && m->bl_ratio) {
+    int w = dt_text_width(&dt_font_big, m->bl_ratio);
+    dt_text(18, y + (DT_BALUN_RATIO_H - dt_font_big.height) / 2, &dt_font_big, T->strong, DT_LEFT, m->bl_ratio);
+    if (m->bl_for) dt_text(18 + w + 10, y + (DT_BALUN_RATIO_H - dt_font_body.height) / 2 + 2, &dt_font_body, T->text, DT_LEFT, m->bl_for);
+    if (m->bl_z && m->bl_z[0]) dt_text(DT_W - 14, y + (DT_BALUN_RATIO_H - dt_font_small.height) / 2 + 3, &dt_font_small, T->muted, DT_RIGHT, m->bl_z);
+  }
+  dt_hline(0, y + DT_BALUN_RATIO_H - 1, DT_W, 1, T->rule);
+  y = tp_cells(m, DT_BALUN_CELL_Y, false) + 4;
+  tp_msg_at(m, y, BL_CHART_Y - 1);
+  // Chart: the ratio PORT 1 sees, against frequency, both log
+  float f0 = m->f0, f1 = m->f1;
+  dt_frame(BL_X, BL_CHART_Y, BL_W, BL_CHART_H, 1, T->border);
+  static const float tick[6] = {1.9e6f, 3.6e6f, 7.1e6f, 14.2e6f, 21.2e6f, 28.5e6f};
+  static const char *const tick_txt[6] = {"1.8", "3.5", "7", "14", "21", "28"};
+  for (int i = 0; i < 6; i++) {
+    int x = logx(tick[i], f0, f1, BL_X, BL_W);
+    dt_vline(x, BL_CHART_Y + 1, BL_CHART_H - 2, 1, T->rule);
+    dt_text(x, BL_CHART_Y + BL_CHART_H + 2, &dt_font_small, T->muted, DT_CENTER, tick_txt[i]);
+  }
+  dt_text(BL_X + BL_W - 4, BL_CHART_Y + 3, &dt_font_small, T->muted, DT_RIGHT, "MHz");
+  static const float lines[5] = {1, 4, 9, 16, 49};
+  static const char *const line_txt[5] = {"1:1", "4:1", "9:1", "16:1", "49:1"};
+  for (int i = 0; i < 5; i++) {                     // labels sit under their lines, the bottom one over it
+    int ly = bl_y(lines[i]);
+    if (i) dt_hline(BL_X, ly, BL_W, 1, T->rule);
+    dt_text(BL_X + 4, i ? ly + 1 : ly - dt_font_small.height - 1, &dt_font_small, T->muted, DT_LEFT, line_txt[i]);
+  }
+  if (m->bl_ref > 1.05f && m->chart_n >= 2) dt_hdash(BL_X, bl_y(m->bl_ref), BL_W, 1, 4, 3, T->two_line);
+  if (m->chart_n >= 2 && m->ca[0] > 0) {
+    int n = m->chart_n;
+    for (int i = 0; i < n; i++) { dt_pts[2 * i] = BL_X + i * (BL_W - 1) / (n - 1); dt_pts[2 * i + 1] = bl_y(m->ca[i]); }
+    dt_polyline(dt_pts, n, 2, T->trace_color);
+  }
+  if (m->tp_have) dt_vline(logx(m->mk_f, f0, f1, BL_X, BL_W) - 1, BL_CHART_Y, BL_CHART_H, 2, T->strong);
+}
+
+// Loss / Gain: hero, a row per band, then delay and length
+static void build_loss(const dt_model_t *m) {
+  tp_hero(m);
+  int y = DT_LOSS_ROW_Y, rh = DT_LOSS_ROW_H;
+  for (int k = 0; k < m->tp_n; k++, y += rh) {
+    bool sel = k == m->tp_sel;
+    if (sel) highlight(y, rh, T->accent);
+    else dt_hline(0, y + rh - 1, DT_W, 1, T->rule);
+    int ty = y + (rh - dt_font_body.height) / 2;
+    dt_text(18, ty, &dt_font_body, sel ? T->accent_text : T->muted, DT_LEFT, m->tp_l[k] ? m->tp_l[k] : "");
+    dt_text(226, ty, &dt_font_body, m->tp_v[k] ? tp_color(m->tp_c[k]) : T->muted, DT_RIGHT, m->tp_v[k] ? m->tp_v[k] : "-");   // (the bold one has capitals only)
+    if (m->tp_v2[k]) dt_text(DT_W - 14, ty + 1, &dt_font_small, T->muted, DT_RIGHT, m->tp_v2[k]);
+  }
+  y += 4;
+  for (int i = 0; i < m->tp_xn; i++, y += 24) row(y, 24, m->tp_xl[i], m->tp_xv[i], T->text);
+  if (m->tp_msg && y + 16 < DT_KEYS_Y) tp_msg_at(m, y + 4, DT_KEYS_Y - 2);
+}
+
+// Filter Check: marker readout, summary rows, then |S21| in dB against 0.5 MHz to 1 GHz (log)
+static int ft_y(const dt_model_t *m, float db) {
+  float top = m->tp_top, bot = m->tp_bot;
+  if (!(top > bot)) return DT_FILT_Y + DT_FILT_H - 1;
+  if (!(db < top)) db = db >= top ? top : bot;        // NaN to the bottom
+  if (db < bot) db = bot;
+  return DT_FILT_Y + (int)((top - db) * (DT_FILT_H - 1) / (top - bot));
+}
+static int ft_x(const dt_model_t *m, int i) { return DT_FILT_X + (m->chart_n > 1 ? i * (DT_FILT_W - 1) / (m->chart_n - 1) : 0); }
+// x of frequency f: log across the grid, even steps when zoomed
+static int ft_fx(const dt_model_t *m, float f) {
+  if (!m->tp_zoom) return logx(f, m->f0, m->f1, DT_FILT_X, DT_FILT_W);
+  if (f < m->f0) f = m->f0;
+  if (f > m->f1) f = m->f1;
+  return DT_FILT_X + (int)((f - m->f0) / ((float)m->f1 - m->f0) * (DT_FILT_W - 1) + 0.5f);
+}
+static void build_filter(const dt_model_t *m) {
+  int y = DT_STATUS_H, h = 90;
+  highlight(y, h, T->accent);
+  dt_text(18, y + 6, &dt_font_small, T->muted, DT_LEFT, "MARKER");
+  if (!m->tp_have) dt_text(18, y + 34, &dt_font_big, T->muted, DT_LEFT, "Measuring...");
+  else {
+    dt_text(18, y + 20, &dt_font_title, T->strong, DT_LEFT, m->tp_big ? m->tp_big : "");
+    dt_text(DT_W - 14, y + 20, &dt_font_title, tp_color(m->tp_tag_c), DT_RIGHT, m->tp_unit ? m->tp_unit : "");
+    dt_text(DT_W - 14, y + 6, &dt_font_small, T->muted, DT_RIGHT, m->tp_was ? m->tp_was : "THROUGH");
+    if (m->tp_sub) dt_text(18, y + 62, &dt_font_bodyb, T->accent_text, DT_LEFT, m->tp_sub);
+  }
+  y += h;
+  if (m->tp_msg && m->tp_msg_warn)                    // a warning takes the summary's place
+    wrap(18, y + 6, DT_W - 36, &dt_font_small, T->warn, m->tp_msg, 15);
+  else
+    for (int i = 0; i < 2 && i < m->tp_xn; i++) row(y + 26 * i, 26, m->tp_xl[i], m->tp_xv[i], T->text);
+  y += 52;
+  // Chart
+  dt_frame(DT_FILT_X, DT_FILT_Y, DT_FILT_W, DT_FILT_H, 1, T->border);
+  if (!m->tp_zoom) {
+    static const float dec[4] = {1e6f, 10e6f, 100e6f, 1000e6f};
+    static const char *const dec_txt[4] = {"1", "10", "100", "1000 MHz"};
+    for (int i = 0; i < 4; i++) {
+      int x = ft_fx(m, dec[i]);
+      if (i < 3) dt_vline(x, DT_FILT_Y + 1, DT_FILT_H - 2, 1, T->rule);
+      dt_text(x, DT_FILT_Y + DT_FILT_H + 2, &dt_font_small, T->muted, i < 3 ? DT_CENTER : DT_RIGHT, dec_txt[i]);
+    }
+  } else {                                            // zoomed: the two ends and the middle, in MHz
+    for (int i = 0; i < 3; i++) {
+      float f = m->f0 + ((float)m->f1 - m->f0) * i / 2;
+      char b[16], *p = dt_fmt_fixed(b, f / 1e6f, f < 10e6f ? 3 : f < 100e6f ? 2 : 1);
+      if (i == 2) cat(p, " MHz");
+      int x = ft_fx(m, f);
+      if (i == 1) dt_vline(x, DT_FILT_Y + 1, DT_FILT_H - 2, 1, T->rule);
+      dt_text(x, DT_FILT_Y + DT_FILT_H + 2, &dt_font_small, T->muted, i == 0 ? DT_LEFT : i == 1 ? DT_CENTER : DT_RIGHT, dt_strdup(b));
+    }
+  }
+  float step = m->tp_scale ? 3 : 20;
+  for (float d = m->tp_top - fmodf(m->tp_top, step); d > m->tp_bot; d -= step) {
+    if (d > m->tp_top) continue;
+    int gy = ft_y(m, d);
+    if (d != 0) dt_hline(DT_FILT_X, gy, DT_FILT_W, 1, T->rule);
+    char b[8]; dt_fmt_fixed(b, d, 0);
+    if (gy > DT_FILT_Y + 2 && gy < DT_FILT_Y + DT_FILT_H - 14) dt_text(DT_FILT_X + 4, gy + 2, &dt_font_small, T->muted, DT_LEFT, dt_strdup(b));
+  }
+  if (0 <= m->tp_top && 0 >= m->tp_bot) dt_hline(DT_FILT_X, ft_y(m, 0), DT_FILT_W, 1, T->border);
+  if (-3 >= m->tp_bot) {
+    dt_hdash(DT_FILT_X, ft_y(m, -3), DT_FILT_W, 1, 4, 3, T->two_line);
+    dt_text(DT_FILT_X + DT_FILT_W - 4, ft_y(m, -3) + 2, &dt_font_small, T->two_line, DT_RIGHT, "-3 dB");
+  }
+  if (m->chart_n >= 2) {
+    int n = m->chart_n;
+    bool fl = false;
+    for (int i = 0; i < n; i++) if (m->cb[i] < 0) { fl = true; break; }
+    if (fl) {                                         // the setup's floor: readings near it are leakage
+      for (int i = 0; i < n; i++) { dt_pts[2 * i] = ft_x(m, i); dt_pts[2 * i + 1] = ft_y(m, m->cb[i]); }
+      dt_polyline(dt_pts, n, 1, T->muted);
+    }
+    if (m->tp_hold) {                                 // HOLD: the earlier curve, thin
+      for (int i = 0; i < n; i++) { dt_pts[2 * i] = ft_x(m, i); dt_pts[2 * i + 1] = ft_y(m, m->tp_hold[i] / 100.0f); }
+      dt_polyline(dt_pts, n, 1, T->text);
+    }
+    for (int i = 0; i < n; i++) { dt_pts[2 * i] = ft_x(m, i); dt_pts[2 * i + 1] = ft_y(m, m->ca[i]); }
+    dt_polyline(dt_pts, n, 2, T->trace_color);
+    int mx = ft_x(m, m->mk), my = ft_y(m, m->ca[m->mk]);
+    dt_vline(mx, DT_FILT_Y, DT_FILT_H, 1, T->strong);
+    dt_rect(mx - 4, my - 4, 9, 9, T->strong);
+    dt_rect(mx - 2, my - 2, 5, 5, T->bg);
+  }
+}
+
+int dt_tp_hit(const dt_model_t *m, int x, int y) {
+  if (m->screen == DT_SCR_CHOKE || m->screen == DT_SCR_BALUN) {
+    int rows = (m->tp_n + 1) / 2, y0 = m->screen == DT_SCR_CHOKE ? DT_CHOKE_CELL_Y : DT_BALUN_CELL_Y;
+    if (y < y0 || y >= y0 + rows * DT_CHOKE_CELL_H) return -1;
+    int k = (x >= DT_W / 2 ? rows : 0) + (y - y0) / DT_CHOKE_CELL_H;
+    return k < m->tp_n ? k : -1;
+  }
+  if (m->screen == DT_SCR_LOSS) {
+    if (y < DT_LOSS_ROW_Y || y >= DT_LOSS_ROW_Y + m->tp_n * DT_LOSS_ROW_H) return -1;
+    return (y - DT_LOSS_ROW_Y) / DT_LOSS_ROW_H;
+  }
+  if (m->screen == DT_SCR_FILTER && m->chart_n >= 2) {
+    if (y < DT_FILT_Y || y >= DT_FILT_Y + DT_FILT_H || x < DT_FILT_X || x >= DT_FILT_X + DT_FILT_W) return -1;
+    return (x - DT_FILT_X) * (m->chart_n - 1) / (DT_FILT_W - 1);
+  }
+  return -1;
+}
+
+// The set-up: THRU (ports joined), FLOOR (leads apart), then what the setup can measure
+static void build_tpsetup(const dt_model_t *m) {
+  tp_ports(m->tp_step);
+  char b[32], *p;
+  dt_hline(0, 92, DT_W, 1, T->border);
+  dt_text(14, 98, &dt_font_small, T->accent_text, DT_LEFT, "SET UP " MDOT " PORT 1 TO PORT 2");
+  if (m->tp_step < 2) { p = cat(b, "STEP "); p = dt_fmt_uint(p, m->tp_step + 1); cat(p, " OF 2"); dt_text(DT_W - 14, 98, &dt_font_small, T->muted, DT_RIGHT, dt_strdup(b)); }
+  dt_hline(0, 115, DT_W, 1, T->border);
+  int y = 126;
+  if (m->tp_step < 2) {
+    dt_text(18, y, &dt_font_title, T->strong, DT_LEFT, m->tp_step == 0 ? "Join the ports" : "Take them apart");
+    y += 42;
+    y += wrap(18, y, DT_W - 36, &dt_font_body, T->para, m->tp_step == 0
+              ? "With the cable or clip leads you'll test with: red to red, black to black, or the cable on both ports. Then press MEASURE."
+              : "Unclip the two reds (the blacks stay together) and lay the leads as they'll be for the test. A cable: unplug it from PORT 2. Then MEASURE.", 18);
+    y += 12;
+    static const char *const nm[2] = {"THRU", "FLOOR"};
+    static const char *const what[2] = {"ports joined", "leads apart"};
+    int rh = 38;
+    for (int i = 0; i < 2; i++, y += rh) {
+      char n[2] = {(char)('1' + i), 0};
+      bool cur = i == m->tp_step, done = i < m->tp_step;
+      if (cur) highlight(y, rh, m->tp_msg_warn ? T->warn : T->accent);
+      else dt_hline(0, y + rh - 1, DT_W, 1, T->rule);
+      dt_text(18, y + (rh - dt_font_body.height) / 2, &dt_font_body, T->muted, DT_LEFT, dt_strdup(n));
+      dt_text(40, y + (rh - dt_font_big.height) / 2, &dt_font_big, cur ? T->accent_text : done ? T->muted : T->text, DT_LEFT, nm[i]);
+      int ry = y + (rh - dt_font_small.height) / 2;
+      if (cur && m->tp_busy) dt_text(DT_W - 14, ry, &dt_font_small, T->accent_text, DT_RIGHT, "measuring...");
+      else if (done) { dt_text(DT_W - 14, ry, &dt_font_small, T->good, DT_RIGHT, "done"); check_mark(DT_W - 60, y + rh / 2 - 5, 10, 2, T->good); }
+      else dt_text(DT_W - 14, ry, &dt_font_small, cur ? T->accent_text : T->muted, DT_RIGHT, what[i]);
+    }
+    y += 16;
+    if (m->tp_msg) wrap(18, y, DT_W - 36, &dt_font_body, m->tp_msg_warn ? T->warn : T->para, m->tp_msg, 18);
+    else if (m->tp_step == 1)
+      wrap(18, y, DT_W - 36, &dt_font_body, T->muted, "FLOOR lets very high impedances (good chokes) read right. For a cable or filter you may SKIP it.", 18);
+    else
+      wrap(18, y, DT_W - 36, &dt_font_body, T->muted, "This zeroes out your leads, so the readings show only the part you test.", 18);
+    soft_keys(m);
+    return;
+  }
+  // Done
+  dt_frame(18, y, 40, 40, 3, m->tp_msg_warn ? T->warn : T->good);
+  if (m->tp_msg_warn) { dt_rect(36, y + 8, 5, 16, T->warn); dt_rect(36, y + 28, 5, 5, T->warn); }
+  else check_mark(26, y + 10, 24, 4, T->good);
+  dt_text(70, y + 4, &dt_font_title, T->strong, DT_LEFT, m->tp_msg_warn ? "Check this" : "Ready");
+  y += 54;
+  dt_hline(0, y - 1, DT_W, 1, T->border);
+  for (int i = 0; i < m->tp_n; i++, y += 30) row(y, 30, m->tp_l[i], m->tp_v[i], tp_color(m->tp_c[i]));
+  y += 12;
+  wrap(18, y, DT_W - 36, &dt_font_body, m->tp_msg_warn ? T->warn : T->para, m->tp_msg ? m->tp_msg
+       : m->tp_floor_skipped ? "Fine for cables and filters. For chokes, AGAIN with the FLOOR step lets very high readings read right."
+                             : "The PORT 2 tests now read through your leads. DONE goes back.", 18);
+  soft_keys(m);
+}
+#endif
+
 //------------------------------------------------------------------------------
 void dt_screen_build(const dt_model_t *m) {
   T = &dt_themes[m->theme < DT_THEME_COUNT ? m->theme : 0];
@@ -1331,5 +1740,23 @@ void dt_screen_build(const dt_model_t *m) {
     case DT_SCR_CABLE:    status_bar(m); build_cable(m); break;
     case DT_SCR_HELP:     status_bar(m); build_help(m); break;
     case DT_SCR_COAXT:    status_bar(m); build_coaxt(m); break;
+#ifdef DT_2PORT
+    case DT_SCR_CHOKE: case DT_SCR_LOSS: case DT_SCR_FILTER:
+      status_bar(m);
+      if (!m->tp_ready) build_tp_first(m);
+      else if (m->screen == DT_SCR_CHOKE) build_choke(m);
+      else if (m->screen == DT_SCR_LOSS) build_loss(m);
+      else build_filter(m);
+      soft_keys(m);
+      break;
+    case DT_SCR_TPSETUP: build_tpsetup(m); break;
+    case DT_SCR_BALUN:
+      status_bar(m);
+      if (!m->tp_ready) build_tp_first(m);
+      else if (m->bl_nocal) build_balun_nocal(m);
+      else build_balun(m);
+      soft_keys(m);
+      break;
+#endif
   }
 }

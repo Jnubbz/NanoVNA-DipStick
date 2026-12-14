@@ -439,3 +439,73 @@ float rf_level_db(const cf_t *z, uint32_t n) {
   if (pk < 0.01f) pk = 0.01f;
   return 20.0f * log10f(pk / 2048.0f);
 }
+
+/* ---------------- PORT 2 ----------------
+   Receiver input PA5 = 0, PB0 = 1 is PORT 2 (worked out on a Rev.D unit). What the bridge
+   switches (PC3, PC4) should be while PORT 2 is read is not known for sure: path A leaves
+   them as for the test port, so the signal goes out of PORT 1 as it does for S11. */
+static uint8_t p2_path;
+void rf_set_p2_path(int k) { p2_path = (uint8_t)(k > 0 && k < RF_P2_PATHS ? k : 0); }
+static void sw_port2(int path) {
+  PIN_SET(GPIOC, 3, path == 2);                      /* A: 0 0 (test port)  B: 0 1 (reference)  C: 1 0 (standard) */
+  PIN_SET(GPIOC, 4, path == 1);
+  PIN_LO(GPIOA, 5);
+  PIN_HI(GPIOB, 0);
+}
+
+#define CLIPS(lo, hi) ((hi) >= 4090 || (lo) <= 5)   /* the 12-bit converter ran into its ends */
+/* Transmission: the reference, then PORT 2, back to back on the one receiver */
+int rf_measure_s21(cf_t *g, uint32_t n) {
+  cf_t ref, p2;
+  int lo, hi;
+  adc_dead = 0;
+  sw_bridge(SW_REF); rd = adc_wr();
+  adc_skip(SETTLE); adc_acc(n, &ref, 0, 0);
+  sw_port2(p2_path);
+  adc_skip(2 * SETTLE); adc_acc(n, &p2, &lo, &hi);   /* a different switch: give it twice the time */
+  sw_bridge(SW_DUT);                                 /* back as the S11 code leaves it */
+  float d = ref.re * ref.re + ref.im * ref.im;
+  if (adc_dead || d <= 0) { g->re = g->im = 0; return 0; }
+  g->re = (p2.re * ref.re + p2.im * ref.im) / d;
+  g->im = (p2.im * ref.re - p2.re * ref.im) / d;
+  return CLIPS(lo, hi) ? 2 : 1;
+}
+
+/* Balun Check: reflection and transmission together (reference, PORT 1's bridge, then PORT 2),
+   so both ratios share one reference reading and the part is measured in one go */
+int rf_measure_both(cf_t *g, cf_t *t, uint32_t n) {
+  cf_t ref, dut, p2;
+  int lo, hi;
+  adc_dead = 0;
+  sw_bridge(SW_REF); rd = adc_wr();
+  adc_skip(SETTLE); adc_acc(n, &ref, 0, 0);
+  sw_bridge(SW_DUT);
+  adc_skip(SETTLE); adc_acc(n, &dut, 0, 0);
+  sw_port2(p2_path);
+  adc_skip(2 * SETTLE); adc_acc(n, &p2, &lo, &hi);
+  sw_bridge(SW_DUT);
+  float d = ref.re * ref.re + ref.im * ref.im;
+  if (adc_dead || d <= 0) { g->re = g->im = t->re = t->im = 0; return 0; }
+  g->re = (dut.re * ref.re + dut.im * ref.im) / d;
+  g->im = (dut.im * ref.re - dut.re * ref.im) / d;
+  t->re = (p2.re * ref.re + p2.im * ref.im) / d;
+  t->im = (p2.im * ref.re - p2.re * ref.im) / d;
+  return CLIPS(lo, hi) ? 2 : 1;
+}
+
+/* Settings > Port 2 test: how loud each input is, so a report (or the user) can tell which path hears PORT 2 */
+void rf_probe(float *db, uint8_t *clip, uint32_t n) {
+  cf_t z;
+  int lo, hi;
+  adc_dead = 0;
+  sw_bridge(SW_REF); rd = adc_wr();
+  adc_skip(SETTLE); adc_acc(n, &z, &lo, &hi); db[0] = rf_level_db(&z, n); clip[0] = CLIPS(lo, hi);
+  sw_bridge(SW_DUT);
+  adc_skip(SETTLE); adc_acc(n, &z, &lo, &hi); db[1] = rf_level_db(&z, n); clip[1] = CLIPS(lo, hi);
+  for (int k = 0; k < RF_P2_PATHS; k++) {
+    sw_port2(k);
+    adc_skip(2 * SETTLE); adc_acc(n, &z, &lo, &hi); db[2 + k] = rf_level_db(&z, n); clip[2 + k] = CLIPS(lo, hi);
+  }
+  sw_bridge(SW_DUT);
+  if (adc_dead) for (int k = 0; k < 2 + RF_P2_PATHS; k++) { db[k] = -99.0f; clip[k] = 0; }
+}

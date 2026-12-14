@@ -10,6 +10,9 @@
  */
 #ifdef __DT_UI__
 #include "dt_screens.h"
+#ifdef DT_2PORT
+#include "dt_twoport.h"     // PORT 2 tests: the grid and the engine the port supplies
+#endif
 
 void lcd_set_rotation(uint8_t r);
 void lcd_set_flip(bool flip);
@@ -44,7 +47,8 @@ void lcd_set_flip(bool flip);
 #define DT_THEME_IDX     ((DT_CFG_THEME & 0x0F) % DT_THEME_COUNT)
 #define DT_COAX_IDX      ((DT_CFG_THEME >> 4) % DT_COAX_COUNT)
 
-enum { V_MENU, V_CHECK, V_MULTI, V_GROUPS, V_BANDS, V_CAL_SETUP, V_CAL_STEP, V_CAL_DONE, V_SETTINGS, V_ABOUT, V_SAVED, V_TUNE, V_KEYPAD, V_CHART, V_CABLE, V_HELP, V_CABLE_TBL, V_COAXT, V_ADV };
+enum { V_MENU, V_CHECK, V_MULTI, V_GROUPS, V_BANDS, V_CAL_SETUP, V_CAL_STEP, V_CAL_DONE, V_SETTINGS, V_ABOUT, V_SAVED, V_TUNE, V_KEYPAD, V_CHART, V_CABLE, V_HELP, V_CABLE_TBL, V_COAXT, V_ADV,
+       V_CHOKE, V_LOSS, V_FILTER, V_TPSETUP, V_P2TEST, V_BALUN };   // from V_CHOKE on: PORT 2 tests (DT_2PORT builds only)
 
 // Main menu entries
 // Cable Check coax types: velocity factor (typical; foam and solid versions differ)
@@ -76,9 +80,18 @@ static const struct { const char *name; freq_t f; } dt_loss_tbl[] = {
 // The main menu holds what a first-time user needs. Charts and tests that go deeper sit one
 // level down, under Advanced, so new ones never crowd the first screen.
 enum { M_CHECK, M_MULTI, M_TUNE, M_SWR, M_CABLE, M_SAVED, M_CAL, M_ADV, M_SETTINGS, M_COUNT };
+#ifdef DT_2PORT
+// The PORT 2 tests sit under Advanced too, after the one-port screens
+enum { A_SMITH, A_RX, A_COAXT, A_CHOKE, A_BALUN, A_LOSS, A_FILTER, A_COUNT };
+#else
 enum { A_SMITH, A_RX, A_COAXT, A_COUNT };   // the SWR Chart is on the main menu: an SWR curve is a beginner's view too
+#endif
 #define DT_VERSION "DT-1.16"      // shown on the About screen (H4 and V2 builds)
+#ifdef DT_2PORT
+#define DT_FV2_VERSION "V0.17-2P.3"   // with the PORT 2 tests (the same number is in NANOVNA_F_V2/Makefile)
+#else
 #define DT_FV2_VERSION "V0.17"    // the NanoVNA-F V2 port's own version (the same number is in NANOVNA_F_V2/Makefile)
+#endif
 #if defined(DT_FV2)
 #ifdef DT_FV3                     // NanoVNA-F V3: its own version number (the same number is in NANOVNA_F_V2/Makefile)
 #undef DT_FV2_VERSION
@@ -115,7 +128,11 @@ static void dt_fv2_set_lcd(const uint8_t id[3]) {
 // U-disk bootloader, and the screen has one way up. Entries past S_COUNT are never
 // listed (their code stays as is); they reuse S_COUNT's number on, so every index
 // stays inside M.items[].
+#ifdef DT_2PORT
+enum { S_THEME, S_JOG, S_TOUCH, S_REF, S_ITU, S_P2TEST, S_ABOUT, S_COUNT, S_BRIGHT = S_COUNT, S_SCREEN, S_GEN, S_BACKUP, S_RESTORE, S_DFU };
+#else
 enum { S_THEME, S_JOG, S_TOUCH, S_REF, S_ITU, S_ABOUT, S_COUNT, S_BRIGHT = S_COUNT, S_SCREEN, S_GEN, S_BACKUP, S_RESTORE, S_DFU };
+#endif
 #elif defined(DT_V2)
 // V2_2: no dimmable backlight, no SD card, no H4 generator chip: those entries
 // sit past S_COUNT, so they are never listed (their code stays as is). They
@@ -211,6 +228,24 @@ static struct {
   char kp[DT_KP_LEN + 1];
   uint8_t kp_target;                   // the keypad was opened from Antenna Check, to type the TARGET (issue #68)
   const char *kp_err;
+#ifdef DT_2PORT
+  // PORT 2 tests
+  uint8_t tp_have;                     // a two-port sweep finished since the screen opened
+  uint8_t tp_from;                     // the screen the set-up was opened from
+  uint8_t tp_step, tp_busy, tp_err;    // set-up: 0 THRU, 1 FLOOR, 2 done; tp_err: TP_ERR_* of the last step
+  uint8_t tp_skipped;                  // the FLOOR step was skipped
+  uint8_t tp_clip;                     // the THRU overloaded PORT 2
+  uint8_t tp_cband, tp_lband;          // the band picked in Choke Check and in Loss / Gain
+  uint8_t tp_pair;                     // Loss / Gain: two of the same part, back to back
+  uint8_t tp_scale;                    // Filter Check: 0 = 80 dB, 1 = the top 12 dB
+  uint8_t tp_mk, tp_mk_set;            // Filter Check marker (chart sample), moved by the user
+  uint8_t tp_zoom;                     // Filter Check: 0 the whole grid, 1 +-15 %, 2 +-3 % around tp_zc
+  freq_t tp_zc;
+  uint8_t tp_hold, tp_hold_zoom;       // HOLD: the screen whose readings are held (0 none), and its zoom
+  freq_t tp_hold_zc;
+  uint8_t bl_band, bl_pair;            // Balun Check: the band picked; two of the same, back to back
+  int8_t bl_slot;                      // Balun Check: the calibration slot it reads S11 through, -1 none
+#endif
 } U;
 
 static const freq_t dt_tune_steps[] = {100, 1000, 10000, 100000, 1000000};
@@ -270,6 +305,287 @@ static void dt_view_range(int b, freq_t *lo, freq_t *hi) {
   *hi = dt_band_hi(b) + m;
 }
 
+#ifdef DT_2PORT
+//------------------------------------------------------------------------------
+// PORT 2 tests: Choke Check, Balun Check, Loss / Gain and Filter Check (the engine is the
+// port's, see dt_twoport.h). Readings are the corrected S21 in measured[1].
+//------------------------------------------------------------------------------
+static const uint8_t dt_choke_band[] = {0, 1, 3, 4, 5, 6, 7, 8, 9, 10};       // 160m to 6m (60m shows on the chart)
+#define DT_CHOKE_N  ((int)sizeof dt_choke_band)
+static const uint8_t dt_loss_band[] = {0, 1, 3, 5, 7, 9, 10, 11, 12, 13, 14};  // 160m to 33cm
+#define DT_LOSS_N   ((int)sizeof dt_loss_band)
+#define DT_CHOKE_F0 1000000u                       // Choke Check sweeps and draws 1 to 60 MHz
+#define DT_CHOKE_F1 60000000u
+#define DT_LOSS_F0  1600000u                       // Loss / Gain: just below 160m to just above 33cm
+#define DT_LOSS_F1  960000000u
+static const uint8_t dt_balun_band[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};        // 160m to 10m
+#define DT_BALUN_N  ((int)sizeof dt_balun_band)
+#define DT_BALUN_F0 1510000u                       // Balun Check: inside the HF ALL calibration (1.5 to 31 MHz),
+#define DT_BALUN_F1 30500000u                      // which it reads S11 through
+// Choke ratings by |Z|. K9YC advises 5 kohm or more (resistive) for transmitting; 500 ohm,
+// ten times the line's impedance, is the usual bare minimum.
+static int dt_choke_stars(float z) { return z >= 5000 ? 5 : z >= 2000 ? 4 : z >= 1000 ? 3 : z >= 500 ? 2 : 1; }
+static const char *const dt_choke_word[6] = {"", "POOR", "WEAK", "FAIR", "GOOD", "EXCELLENT"};
+
+static void dt_go(uint8_t view, uint8_t sel);
+static void dt_move(int dir);
+static void dt_build_model(void);
+// Filter Check zoom: +-15 % or +-3 % around U.tp_zc, inside the grid (the engine clamps the same way)
+static void dt_zoom_span(freq_t *f0, freq_t *f1) {
+  float k = U.tp_zoom == 1 ? 0.15f : 0.03f, c = (float)U.tp_zc;
+  float a = c * (1 - k), b = c * (1 + k);
+  *f0 = a < TP_F0 ? TP_F0 : (freq_t)a;
+  *f1 = b > TP_F1 ? TP_F1 : (freq_t)b;
+}
+// Frequency of point i of what Filter Check swept: the grid, or the zoom's even steps
+static freq_t dt_ff(int i) {
+  if (!U.tp_zoom) return tp_freq(i);
+  freq_t a, b; dt_zoom_span(&a, &b);
+  return a + (freq_t)((uint64_t)(b - a) * (uint32_t)i / (TP_N - 1));
+}
+static bool dt_tp_view(uint8_t v) { return v == V_CHOKE || v == V_LOSS || v == V_FILTER || v == V_BALUN; }
+// HOLD keeps a screen's readings to compare with: Choke Check 1000 log10 |Z|, Filter Check dB x 100
+static int16_t dt_hold_c[DT_CHART_MAX], dt_hold_b[DT_LIST_MAX];
+static bool dt_tp_ready(void) { return (tp_flags() & TP_HAVE_THRU) != 0; }
+static uint8_t dt_tp_on;                           // the engine is sweeping or probing for a screen
+
+// Start the sweeps a screen needs, stop them when it closes (help pages keep them going)
+static void dt_tp_switch(uint8_t from, uint8_t to) {
+  if (to == V_HELP) return;
+  if (to == V_P2TEST) { if (from != to) U.tp_have = 0; tp_probe(1); dt_tp_on = 1; return; }
+  if (to == V_BALUN && from != V_HELP) {           // S11 goes through the calibration that covers 160m to 10m
+    U.bl_slot = (int8_t)dt_cal_slot_for(1800000, 29700000);
+    if (U.bl_slot >= 0) load_properties(U.bl_slot);
+  }
+  if (dt_tp_view(to) && dt_tp_ready() && (to != V_BALUN || U.bl_slot >= 0)) {
+    tp_live_s11(0);
+    if (to == V_BALUN) { tp_live(tp_index(DT_BALUN_F0), tp_index(DT_BALUN_F1)); tp_live_s11(1); }
+    else if (to == V_CHOKE) tp_live(tp_index(DT_CHOKE_F0), tp_index(DT_CHOKE_F1));
+    else if (to == V_LOSS) tp_live(tp_index(DT_LOSS_F0), tp_index(DT_LOSS_F1));
+    else if (U.tp_zoom) { freq_t a, b; dt_zoom_span(&a, &b); tp_live_span(a, b); }
+    else tp_live(0, TP_N - 1);
+    if (from != to && from != V_HELP) U.tp_have = 0;
+    dt_tp_on = 1;
+    return;
+  }
+  tp_live(-1, -1); tp_probe(0);
+  if (dt_tp_on) U.have = false;                    // the S11 sweep starts again: nothing to show yet
+  dt_tp_on = 0;
+}
+
+static float dt_db(const float *s) { float q = s[0] * s[0] + s[1] * s[1]; return q > 1e-20f ? 10.0f * log10f(q) : -200.0f; }
+// S21 at f: straight between the grid points either side (fine where the phase turns slowly: chokes)
+static void dt_s21_at(freq_t f, float s[2]) {
+  float p = tp_pos(f); int i = (int)p;
+  if (i > TP_N - 2) i = TP_N - 2;
+  float t = p - (float)i;
+  for (int c = 0; c < 2; c++) s[c] = measured[1][i][c] * (1.0f - t) + measured[1][i + 1][c] * t;
+}
+// |S21| in dB at f, from the dB either side (a long cable turns the phase too fast to mix the complex values)
+static float dt_s21_db_at(freq_t f) {
+  float p = tp_pos(f); int i = (int)p;
+  if (i > TP_N - 2) i = TP_N - 2;
+  float t = p - (float)i;
+  return dt_db(measured[1][i]) * (1.0f - t) + dt_db(measured[1][i + 1]) * t;
+}
+// The setup's floor at f in dB (0 if not measured)
+static float dt_floor_db(freq_t f) { float fl = tp_floor(tp_index(f)); return fl > 0 ? 20.0f * log10f(fl) : 0.0f; }
+
+// Series impedance from S21 between two 50 ohm ports (G3TXQ): Z = 2 Z0 (1 / S21 - 1)
+typedef struct { float z, r, x, zlim; uint8_t lim; } dt_choke_t;
+static void dt_choke_at(freq_t f, dt_choke_t *c) {
+  float s[2]; dt_s21_at(f, s);
+  float q = s[0] * s[0] + s[1] * s[1];
+  if (q < 1e-14f) q = 1e-14f;
+  c->r = 100.0f * (s[0] / q - 1.0f);
+  c->x = -100.0f * s[1] / q;
+  c->z = sqrtf(c->r * c->r + c->x * c->x);
+  float fl = tp_floor(tp_index(f));
+  c->zlim = fl > 0 ? 100.0f * (1.0f / fl - 1.0f) : 0.0f;
+  c->lim = fl > 0 && q < fl * fl;                  // under the floor: it is at least the limit, we can't say more
+  if (c->lim) c->z = c->zlim;
+}
+// "850", "4.2k", "42k": short, for the band cells
+static char *dt_fmt_kohm(char *p, float z) {
+  if (z < 999.5f) return dt_fmt_uint(p, (uint32_t)(z + 0.5f));
+  p = z < 9950.0f ? dt_fmt_fixed(p, z / 1000.0f, 1) : dt_fmt_uint(p, (uint32_t)(z / 1000.0f + 0.5f));
+  *p++ = 'k'; *p = 0;
+  return p;
+}
+
+// Loss (> 0) or gain (< 0) in dB at f; PAIR halves it (two of the same part back to back)
+static float dt_tp_loss_at(freq_t f) { float l = -dt_s21_db_at(f); return U.tp_pair ? l / 2 : l; }
+
+// Balun Check at f, from S11 (measured[0]) and the enhanced S21 (measured[1]). The balun's coax side
+// goes on PORT 2, which loads it with 50 ohm as the coax would; PORT 1 drives its antenna side, so it
+// works at its own impedances and PORT 1 reads the load it suits (12.5 ohm for a 4:1 unun, 200 for a
+// 4:1 balun). Its own loss is what goes in but doesn't come out: 1 - |S21|^2 / (1 - |S11|^2). The
+// mismatch at PORT 1 (1.9 dB for a 4:1) sends power back, which isn't lost in the balun: it's left out.
+typedef struct { float zr, zx, ratio, eta, loss, s2; uint8_t high, ok; } dt_balun_t;
+static void dt_balun_at(freq_t f, dt_balun_t *b) {
+  float p = tp_pos(f); int i = (int)p;
+  if (i > TP_N - 2) i = TP_N - 2;
+  float t = p - (float)i, g[2], s[2];
+  for (int c = 0; c < 2; c++) {
+    g[c] = measured[0][i][c] * (1.0f - t) + measured[0][i + 1][c] * t;
+    s[c] = measured[1][i][c] * (1.0f - t) + measured[1][i + 1][c] * t;
+  }
+  float dr = 1.0f - g[0], di = -g[1], q = dr * dr + di * di;   // Z = 50 (1 + g) / (1 - g)
+  if (q < 1e-9f) q = 1e-9f;
+  b->zr = 50.0f * ((1.0f + g[0]) * dr + g[1] * di) / q;
+  b->zx = 50.0f * (g[1] * dr - (1.0f + g[0]) * di) / q;
+  float z = sqrtf(b->zr * b->zr + b->zx * b->zx);
+  b->high = z >= 50.0f;                            // PORT 1 is on the high-impedance side: it suits high loads
+  b->ratio = b->high ? z / 50.0f : 50.0f / (z > 0.01f ? z : 0.01f);
+  float in = 1.0f - (g[0] * g[0] + g[1] * g[1]);  // share of the power that goes in
+  b->ok = in >= 0.2f;                              // past about 18:1 the loss is too small a difference to read
+  b->s2 = s[0] * s[0] + s[1] * s[1];
+  b->eta = in > 0.01f ? b->s2 / in : 0.0f;
+  b->loss = b->eta > 1.0f ? 0.0f : b->eta > 1e-6f ? -10.0f * log10f(b->eta) : 60.0f;
+}
+// Ratings by the real loss: at 100 W, 0.3 dB warms the core by 7 W and 1 dB by 21 W
+static int dt_balun_stars(float l) { return l <= 0.3f ? 5 : l <= 0.6f ? 4 : l <= 1.0f ? 3 : l <= 2.0f ? 2 : 1; }
+// The nearest usual ratio, if within 25 % (PORT 2 is not exactly 50 ohm, and leads and the core
+// move the reading on the band edges), or 0
+static float dt_ratio_snap(float r) {
+  static const float std[] = {1.0f, 1.5f, 2.0f, 4.0f, 6.25f, 9.0f};
+  float best = 0, bq = 0;
+  for (unsigned i = 0; i < sizeof std / sizeof std[0]; i++) {
+    float q = r > std[i] ? r / std[i] : std[i] / r;
+    if (!(best > 0) || q < bq) { best = std[i]; bq = q; }
+  }
+  return bq <= 1.25f ? best : 0;
+}
+// Median of n values (sorts them): one odd band can't move it
+static float dt_median(float *v, int n) {
+  for (int a = 1; a < n; a++)
+    for (int b = a; b > 0 && v[b] < v[b - 1]; b--) { float t = v[b]; v[b] = v[b - 1]; v[b - 1] = t; }
+  return n <= 0 ? 0 : (n & 1) ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) * 0.5f;
+}
+static char *dt_fmt_ratio(char *p, float r) {      // "4:1", "6.25:1", "3.2:1", "52:1"
+  p = r >= 20.0f ? dt_fmt_uint(p, (uint32_t)(r + 0.5f)) : dt_fmt_fixed(p, r, r == 6.25f ? 2 : r == (float)(int)r ? 0 : 1);
+  return dt_cat(p, ":1");
+}
+static char *dt_fmt_ohm_short(char *p, float z) {  // "12.5", "200", "2450"
+  return z < 10.0f ? dt_fmt_fixed(p, z, 1) : z < 100.0f && z != (float)(int)z ? dt_fmt_fixed(p, z, 1) : dt_fmt_uint(p, (uint32_t)(z + 0.5f));
+}
+
+// One-way delay through what joins the ports, from the slope of the S21 phase (s, -1 if it can't be told).
+// Followed up from the bottom of the sweep while the phase turns less than 90 degrees a point.
+static float dt_tp_delay(void) {
+  int i0 = tp_index(DT_LOSS_F0), i1 = tp_index(DT_LOSS_F1), n = 0;
+  float prev = 0, unw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+  for (int i = i0; i <= i1; i++) {
+    const float *v = measured[1][i];
+    if (v[0] * v[0] + v[1] * v[1] < 0.01f) break;   // under -20 dB: too weak to follow
+    float ph = atan2f(v[1], v[0]);
+    if (n) {
+      float d = ph - prev;
+      while (d > 3.14159265f) d -= 6.2831853f;
+      while (d < -3.14159265f) d += 6.2831853f;
+      if (d > 1.5707963f || d < -1.5707963f) break;
+      unw += d;
+    } else unw = ph;
+    prev = ph;
+    float x = tp_freq(i) * 1e-6f;
+    sx += x; sy += unw; sxx += x * x; sxy += x * unw; n++;
+  }
+  float den = n * sxx - sx * sx;
+  if (n < 8 || den <= 0) return -1;
+  float d = -(n * sxy - sx * sy) / den / 6.2831853f * 1e-6f;
+  return d > 0.3e-9f ? d : -1;
+}
+
+// Filter Check: what the response looks like
+enum { DT_FT_BLOCKS, DT_FT_FLAT, DT_FT_LOW, DT_FT_HIGH, DT_FT_BAND, DT_FT_NOTCH };
+typedef struct { uint8_t type; float best; freq_t best_f, lo, hi, notch_f; float notch; } dt_filter_t;
+static freq_t dt_cross_f(int i, int j, float level) {   // between points i (above level) and j (below)
+  float a = dt_db(measured[1][i]), b = dt_db(measured[1][j]), t = a != b ? (a - level) / (a - b) : 0;
+  if (t < 0) t = 0;
+  if (t > 1) t = 1;
+  float fi = (float)dt_ff(i), fj = (float)dt_ff(j);
+  return (freq_t)(fi + t * (fj - fi) + 0.5f);
+}
+static void dt_filter_analyze(dt_filter_t *r) {
+  int ib = 0;
+  float best = -999;
+  for (int i = 0; i < TP_N; i++) { float d = dt_db(measured[1][i]); if (d > best) { best = d; ib = i; } }
+  r->best = best; r->best_f = dt_ff(ib); r->notch = 0; r->notch_f = 0;
+  r->lo = dt_ff(0); r->hi = dt_ff(TP_N - 1);
+  if (best < -30.0f) { r->type = DT_FT_BLOCKS; return; }
+  float lv = best - 3.0f;
+  int a = ib, b = ib;
+  while (a > 0 && dt_db(measured[1][a - 1]) >= lv) a--;
+  while (b < TP_N - 1 && dt_db(measured[1][b + 1]) >= lv) b++;
+  if (a > 0) r->lo = dt_cross_f(a, a - 1, lv);
+  if (b < TP_N - 1) r->hi = dt_cross_f(b, b + 1, lv);
+  // Does it pass again further out? Then it is a band-stop: the deepest point between
+  int again = -1;
+  for (int i = b + 1; i < TP_N && again < 0; i++) if (dt_db(measured[1][i]) >= lv) again = i;
+  int from = b, to = again;
+  if (again < 0) {
+    for (int i = a - 1; i >= 0 && again < 0; i--) if (dt_db(measured[1][i]) >= lv) again = i;
+    from = again; to = a;
+  }
+  if (again >= 0) {
+    int im = from;
+    for (int i = from; i <= to; i++) if (dt_db(measured[1][i]) < dt_db(measured[1][im])) im = i;
+    r->type = DT_FT_NOTCH; r->notch = dt_db(measured[1][im]); r->notch_f = dt_ff(im);
+    return;
+  }
+  r->type = a == 0 && b == TP_N - 1 ? DT_FT_FLAT : a == 0 ? DT_FT_LOW : b == TP_N - 1 ? DT_FT_HIGH : DT_FT_BAND;
+}
+static char *dt_fmt_mhz(char *p, freq_t f) {        // "34.2", "146", "0.51"
+  float m = f / 1e6f;
+  return dt_fmt_fixed(p, m, m < 1 ? 2 : m < 100 ? 1 : 0);
+}
+static void dt_tp_open(uint8_t v) {
+  if (v == V_FILTER) { U.tp_mk_set = 0; U.tp_zoom = 0; }
+  dt_go(v, 0);
+}
+// ZOOM: the whole grid, then +-15 % and +-3 % around the marker, then back
+static void dt_tp_zoom(void) {
+  freq_t f = dt_ff(2 * U.tp_mk);
+  U.tp_zoom = (uint8_t)((U.tp_zoom + 1) % 3);
+  U.tp_zc = f;                                   // each step centres on the marker
+  if (U.tp_zoom) {
+    freq_t a, b; dt_zoom_span(&a, &b);
+    tp_live_span(a, b);
+    int k = (int)(((float)f - (float)a) / ((float)b - (float)a) * (DT_CHART_MAX - 1) + 0.5f);
+    U.tp_mk = (uint8_t)(k < 0 ? 0 : k > DT_CHART_MAX - 1 ? DT_CHART_MAX - 1 : k);
+  } else {
+    tp_live(0, TP_N - 1);
+    U.tp_mk = (uint8_t)((tp_index(f) + 1) / 2);
+  }
+  U.tp_mk_set = 1; U.tp_have = 0;
+  U.dirty = true;
+}
+static float powf10_k(int16_t v) { return expf(v * 0.0023025851f); }   // 10^(v / 1000)
+// HOLD: keep what is on screen now, to compare with; CLEAR drops it
+static void dt_tp_hold(void) {
+  if (U.tp_hold == U.view) { U.tp_hold = 0; U.dirty = true; return; }
+  if (!U.tp_have) return;
+  dt_build_model();
+  for (int i = 0; i < M.chart_n && i < DT_CHART_MAX; i++) {
+    float v = M.ca[i];
+    if (U.view == V_CHOKE) dt_hold_c[i] = (int16_t)(1000.0f * log10f(v > 1 ? v : 1) + 0.5f);
+    else dt_hold_c[i] = (int16_t)(v < -300 ? -30000 : v > 300 ? 30000 : v * 100.0f);
+  }
+  if (U.view == V_CHOKE)
+    for (int k = 0; k < DT_CHOKE_N; k++) {
+      dt_choke_t c; dt_choke_at(dt_band_center(dt_choke_band[k]), &c);
+      dt_hold_b[k] = (int16_t)(1000.0f * log10f(c.z > 1 ? c.z : 1) + 0.5f);
+    }
+  U.tp_hold = U.view; U.tp_hold_zoom = U.tp_zoom; U.tp_hold_zc = U.tp_zc;
+  U.dirty = true;
+}
+static void dt_tp_setup(void) {
+  U.tp_from = U.view;
+  U.tp_step = 0; U.tp_busy = 0; U.tp_err = 0; U.tp_skipped = 0;
+  dt_go(V_TPSETUP, 0);
+}
+#endif
+
 static void dt_tune_leave(void);
 static int dt_sd_restore(uint8_t mark);
 static float dt_cx_len_m(void);
@@ -277,6 +593,9 @@ static bool dt_cx_vf_ok(void);
 static void dt_go(uint8_t view, uint8_t sel) {
   if (view != U.view) DT_LOG("view %d -> %d", U.view, view);
   if (U.view == V_TUNE && view != V_TUNE && view != V_KEYPAD && view != V_HELP) dt_tune_leave();   // keypad and help stay in Tune Mode
+#ifdef DT_2PORT
+  dt_tp_switch(U.view, view);
+#endif
   U.cab_pick = 0;
   U.vf_edit = 0;
   U.about_taps = 0;
@@ -421,8 +740,13 @@ static const char *const dt_menu_notes[] = {
   "SWR across the band with a marker. Jog moves it, tap the chart to jump.",
   "Length, loss and open or shorted far end of a coax run. Leave the far end open.",
   "Results you saved in Antenna Check. Lay one over a live sweep to see what changed.",
+#ifdef DT_2PORT
+  "Step-by-step open, short and load calibration on PORT 1, and the PORT 2 set-up.",
+  "Smith and R + jX charts, Coax Test, and the PORT 2 tests: choke, balun, loss and filter.",
+#else
   "Step-by-step open, short and load calibration on PORT 1.",
   "The Smith and R + jX charts and Coax Test, for when you want more than SWR.",
+#endif
   "Theme, brightness, screen orientation, jog direction, touch calibration and SD backup.",
 };
 _Static_assert(sizeof dt_menu_notes / sizeof dt_menu_notes[0] == M_COUNT, "one note per main menu entry");
@@ -430,6 +754,12 @@ static const char *const dt_adv_notes[] = {
   "Impedance on the Smith chart, with the 2:1 circle and a marker.",
   "Resistance and reactance across the band, with a marker.",
   "A cable's impedance (Z0) from open and shorted readings, and its VF if you know the length.",
+#ifdef DT_2PORT
+  "A common-mode choke between PORT 1 and PORT 2: its impedance on every band, rated.",
+  "A balun or unun between PORT 1 and PORT 2: its ratio, which side is which, and its real loss.",
+  "Loss (or gain) of a cable, filter or attenuator between PORT 1 and PORT 2, band by band.",
+  "What a filter between PORT 1 and PORT 2 lets through, 0.5 MHz to 1 GHz.",
+#endif
 };
 _Static_assert(sizeof dt_adv_notes / sizeof dt_adv_notes[0] == A_COUNT, "one note per Advanced entry");
 
@@ -468,6 +798,24 @@ static const char *dt_help_text(uint8_t view) {
                           "If the far end reads as a SHORT, the length shown is the distance to it: look for a short or a crushed spot there.";
   case V_CHART:    return "#CHARTS\nSWR, Smith and R + jX across the band. Roll the jog to move the marker or tap the chart; its readings are at the top.\nPush the jog or press CHART for the next chart. The arrows step bands.\n"
                           "On the Smith chart the green circle is SWR 2:1: inside it is under 2.";
+#ifdef DT_2PORT
+  case V_CHOKE:    return "#CHOKE CHECK\nA common-mode choke's impedance on every band. 5 k" OHM " and up is excellent for transmitting (K9YC); under 500 " OHM " is poor.\n"
+                          "#HOOKING UP\nEach port's red clip to one end of the choke, with the coax centre and braid twisted together there. The two black clips go to each other, never to the choke.\n"
+                          "#READING IT\nLeft and right pick a band. The green line is the resistive part R: where it nears the yellow |Z|, the choke is resistive, the best kind. A > means past what the setup reads.\n"
+                          "HOLD keeps the readings: change the choke (turns, core) and compare. CLEAR drops them.";
+  case V_BALUN:    return "#BALUN CHECK\nA balun or unun's own loss on each band, and its ratio. Its coax side goes on PORT 2, a 50 " OHM " load like your coax; its antenna side on PORT 1. That way it works at its real impedances.\n"
+                          "\"For 12.5 " OHM " loads\" is what it suits on its antenna side, read on the bands where it loses under 1 dB. The mismatch at PORT 1 is taken out: a perfect 4:1 reads 0 dB, not 1.9.\n"
+                          "#FIRST\nCalibrate HF ALL and set up PORT 2 with the same leads, at the clip tips. For the LOAD step, clip PORT 1's leads to PORT 2's.\n"
+                          "#PAIR\nTwo of the same: coax sides on the ports, the other sides joined. Each one's loss shows.";
+  case V_LOSS:     return "#LOSS / GAIN\nPut a cable, filter, balun, attenuator or preamp between PORT 1 and PORT 2. Each band shows the dB lost, and how much of your power gets through.\n"
+                          "#PAIR\nTwo of the same part back to back (two baluns, two ununs)? PAIR halves the loss: it shows one of them.\n"
+                          "#A CABLE\nDELAY is how long the signal takes to get through. IF IT'S COAX turns that into a length, with the coax type picked in Cable Check.";
+  case V_FILTER:   return "#FILTER CHECK\nWhat a filter lets through, 0.5 MHz to 1 GHz. The top of the chart is no loss: the further down the line, the more the filter blocks.\n"
+                          "Left and right move the marker; tap the chart to jump. ZOOM (or the middle key) looks closer around the marker: 30 %, then 6 % wide. TOP shows just the top 12 dB. HOLD keeps a curve to compare.\n"
+                          "PASSES is where the loss is within 3 dB of the best: the passband. A low-pass filter's top edge is its cutoff.";
+  case V_P2TEST:   return "#PORT 2 TEST\nLevels at 10 MHz: the reference, PORT 1 and three ways to switch to PORT 2. Path A is how the stock firmware does it, as far as is known.\n"
+                          "With a cable from PORT 1 to PORT 2, the path in use should read 30 dB or more above what it reads without one (often above Reference too). If only B or C does that, USE it and please report it.";
+#endif
   case V_SAVED:    return "#SAVED RESULTS\nResults you saved in Antenna Check. Select one to lay its curve under a live sweep and see what your last change did.";
   case V_SETTINGS: return "#SETTINGS\nReference 75 " OHM " is for TV coax and 75 " OHM " antennas: SWR and the Smith chart are worked out against 75 " OHM ". Calibrate with your normal 50 " OHM " LOAD as usual.\n"
                           "#ITU REGION\nPicks the IARU band plan for Antenna Check MODE targets and for band edges that differ by region (40m, 80m, 160m, 2m, 70cm). Region 2 is the Americas default.\n"
@@ -479,6 +827,364 @@ static const char *dt_help_text(uint8_t view) {
   }
   return NULL;
 }
+
+#ifdef DT_2PORT
+// Choke Check, Loss / Gain and Filter Check: the model of whichever is open
+// Balun Check: the hero is the picked band's real loss; under it the ratio, then a cell per band and the ratio across HF
+static void dt_balun_model(void) {
+  static char big[12], unit[8], head[32], sub[48], val[DT_BALUN_N][12], rtxt[12], ftxt[32], ztxt[28], msg[112];
+  M.screen = DT_SCR_BALUN; M.title = "BALUN CHECK";
+  M.tp_ready = dt_tp_ready();
+  M.tp_have = U.tp_have;
+  if (!M.tp_ready) {
+    M.tp_msg = "Balun Check measures a balun or unun between PORT 1 and PORT 2. First, a 30-second set-up zeroes out your clip leads.";
+    dt_set_keys("MENU", "SET UP", NULL, NULL);
+    M.key_wide_last = 1;
+    return;
+  }
+  if (U.bl_slot < 0) {                             // it reads S11 too: that needs PORT 1 calibrated on HF
+    M.bl_nocal = 1;
+    dt_set_keys("MENU", "CALIBRATE", NULL, NULL);
+    M.key_wide_last = 1;
+    return;
+  }
+  int sel = U.bl_band < DT_BALUN_N ? U.bl_band : 0;
+  M.band = dt_bands[dt_balun_band[sel]].name;
+  dt_set_keys("MENU", DT_KEY_DOWN, DT_KEY_UP, "SET UP");
+  M.keys[4] = U.bl_pair ? "PAIR ON" : "PAIR";
+  M.key_plain_last = !U.bl_pair;                   // a switch: lit only when on
+  M.tp_n = DT_BALUN_N; M.tp_sel = sel;
+  int i0 = tp_index(DT_BALUN_F0), i1 = tp_index(DT_BALUN_F1);
+  M.f0 = tp_freq(i0); M.f1 = tp_freq(i1);
+  M.mk_f = dt_band_center(dt_balun_band[sel]);
+  for (int k = 0; k < DT_BALUN_N; k++) M.tp_l[k] = dt_bands[dt_balun_band[k]].name;
+  char *p = dt_cat(head, U.bl_pair ? "EACH ONE, ON " : "LOSS ON "); dt_cat(p, M.band);
+  M.tp_head = head;
+  if (!U.tp_have) return;
+  M.tp_big = big; M.tp_unit = unit; M.tp_sub = sub;
+  big[0] = unit[0] = sub[0] = 0;
+  dt_balun_t bb[DT_BALUN_N];
+  float rs[DT_BALUN_N], rg[DT_BALUN_N];
+  int nhigh = 0, ndead = 0, nmore = 0, ng = 0;
+  for (int k = 0; k < DT_BALUN_N; k++) {
+    dt_balun_at(dt_band_center(dt_balun_band[k]), &bb[k]);
+    rs[k] = bb[k].ratio;
+    nhigh += bb[k].high;
+    if (bb[k].ok && bb[k].loss <= (U.bl_pair ? 2.0f : 1.0f)) rg[ng++] = bb[k].ratio;   // where it works as a transformer
+    ndead += bb[k].s2 < 0.001f;                    // under -30 dB: nothing gets through
+    nmore += bb[k].eta > 1.15f;                    // more out than in: the set-up and calibration disagree
+  }
+  // The ratio: the median of the bands where it loses under 1 dB (2 for a PAIR). Loss moves the reading too
+  // (a 4:1 losing 5 dB on 10m reads near 2:1 there), so those bands don't vote. Under three good bands it is
+  // lossy: the median of all ten, not rounded to a usual ratio.
+  bool lossy = ng < 3;
+  float rmed = lossy ? dt_median(rs, DT_BALUN_N) : dt_median(rg, ng), snap = lossy ? 0 : dt_ratio_snap(rmed), r = snap > 0 ? snap : rmed;
+  bool high = nhigh * 2 >= DT_BALUN_N, dead = ndead == DT_BALUN_N;
+  bool shorted = dead && !high;
+  // The ratio row: "4:1", the load it suits (with the coax side on PORT 2), and what PORT 1 sees on this band
+  M.bl_ratio = rtxt; M.bl_for = ftxt; M.bl_z = ztxt;
+  M.bl_ref = dead || lossy ? 0 : r;
+  bool huge = !dead && rmed > 12.0f;               // an end-fed's 49:1 or 64:1: PORT 2 can't load it right
+  if (dead) { strcpy(rtxt, "-"); strcpy(ftxt, shorted ? "reads shorted" : "reads open"); }
+  else if (huge) { strcpy(rtxt, "HIGH"); strcpy(ftxt, "49:1 or 64:1?"); M.bl_ref = 0; }
+  else {
+    dt_fmt_ratio(rtxt, r);
+    if (U.bl_pair) strcpy(ftxt, "two, back to back");
+    else if (lossy) strcpy(ftxt, "lossy, so not exact");
+    else {
+      p = dt_cat(ftxt, "for ");
+      p = dt_fmt_ohm_short(p, r < 1.12f ? 50.0f : high ? 50.0f * r : 50.0f / r);
+      dt_cat(p, " " OHM " loads");
+    }
+  }
+  { const dt_balun_t *c = &bb[sel];                // R + jX on PORT 1 (nothing when it reads open or shorted)
+    float ax = c->zx < 0 ? -c->zx : c->zx;
+    ztxt[0] = 0;
+    if (!dead && c->zr > -1 && c->zr < 99999 && ax < 99999) {
+      p = c->zr < 10 ? dt_fmt_fixed(ztxt, c->zr > 0 ? c->zr : 0, 1) : dt_fmt_uint(ztxt, (uint32_t)(c->zr + 0.5f));
+      p = dt_cat(p, c->zx < 0 ? " - j" : " + j");
+      p = ax < 10 ? dt_fmt_fixed(p, ax, 1) : dt_fmt_uint(p, (uint32_t)(ax + 0.5f));
+      dt_cat(p, " " OHM);
+    } }
+  // Cells, and the hero for the picked band
+  for (int k = 0; k < DT_BALUN_N; k++) {
+    const dt_balun_t *c = &bb[k];
+    float l = U.bl_pair ? c->loss * 0.5f : c->loss;
+    int st = dt_balun_stars(l);
+    bool none = dead || huge || !c->ok;
+    if (none) strcpy(val[k], "-");
+    else { char *q = dt_fmt_fixed(val[k], l, 2); dt_cat(q, " dB"); }
+    M.tp_v[k] = val[k];
+    M.tp_c[k] = none ? 3 : st >= 4 ? 1 : st >= 3 ? 0 : 2;
+    if (k != sel) continue;
+    if (dead) { strcpy(big, "-"); M.tp_tag = shorted ? "SHORTED?" : "NOTHING?"; M.tp_tag_c = 2; continue; }
+    if (none) { strcpy(big, "-"); M.tp_tag = "HIGH RATIO"; M.tp_tag_c = 3; strcpy(sub, "its loss can't be read this way"); continue; }
+    dt_fmt_fixed(big, l, 2); strcpy(unit, "dB");
+    M.tp_tag = dt_choke_word[st]; M.tp_tag_c = st >= 4 ? 1 : st >= 3 ? 0 : 2; M.tp_stars = st;
+    float eta = expf(-0.23025851f * l);            // 10^(-l / 10)
+    int heat = (int)(100.0f * (1.0f - eta) + 0.5f);
+    char *q = dt_fmt_uint(sub, (uint32_t)(100.0f * eta + 0.5f));
+    q = dt_cat(q, "% through, ");
+    if (heat < 1) dt_cat(q, "under 1 W heat at 100 W");
+    else { q = dt_fmt_uint(q, (uint32_t)heat); dt_cat(q, " W heat at 100 W"); }
+  }
+  // The ratio across HF, a point per grid frequency
+  int n = 0;
+  for (int i = i0; i <= i1 && n < DT_CHART_MAX; i++) {
+    dt_balun_t c; dt_balun_at(tp_freq(i), &c);
+    M.ca[n++] = dead ? 0 : c.ratio;
+  }
+  M.chart_n = (uint8_t)n;
+  // One message, the most useful first
+  const dt_balun_t *c = &bb[sel];
+  M.tp_msg = msg; msg[0] = 0;
+  if (tp_clips()) { M.tp_msg = "Too strong for PORT 2 at some frequencies: readings there are off. An attenuator in line fixes it."; M.tp_msg_warn = 1; }
+  else if (dead) { M.tp_msg = shorted ? "Nothing gets through and PORT 1 reads a short. Is a clip touching the wrong lead?"
+                                      : "Nothing gets through. Is the balun clipped in, PORT 1 on one side, PORT 2 on the other?"; M.tp_msg_warn = 1; }
+  else if (nmore * 2 > DT_BALUN_N) { M.tp_msg = "More comes out than goes in. Calibrate HF ALL and set up PORT 2 again, both with these leads."; M.tp_msg_warn = 1; }
+  else if (huge || !c->ok) {                       // an end-fed's 49:1 or 64:1: the resistor test instead
+    M.tp_msg = "Too high a ratio to read this way. Put 2450 " OHM " (49:1) or 3200 " OHM " (64:1) on its wire end, then Antenna Check.";
+    M.tp_msg_warn = 1;
+  }
+  else if (U.bl_pair && rmed > 1.3f) { p = dt_cat(msg, "PAIR is on, but the two don't match: together they read "); p = dt_fmt_ratio(p, rmed); dt_cat(p, "."); M.tp_msg_warn = 1; }
+  else if (U.bl_pair) M.tp_msg = "PAIR: two of the same, coax sides on the ports, the other sides joined. Each one's loss shows.";
+  else if (dt_cal_state() == 2) { M.tp_msg = "A starter calibration is in use, so impedances are rough. Calibrate HF ALL with your leads on."; M.tp_msg_warn = 1; }
+  else if ((c->zx < 0 ? -c->zx : c->zx) > 0.35f * c->zr) {   // which way it leans says why
+    bool low = M.mk_f < 8000000;                   // 160m to 40m
+    if (!low) M.tp_msg = "Reactive here: on high bands, mostly the leads and windings. Keep them short.";
+    else if (c->zx > 0) M.tp_msg = "Inductive on a low band: it needs more turns, or more core.";
+    else if (c->high) M.tp_msg = "Capacitive here: the windings' own capacitance, or a wiring mix-up.";
+    else { M.tp_msg = "Capacitive on a low band: check the wiring, where each winding starts and ends."; M.tp_msg_warn = 1; }
+  }
+  else {
+    int kb = 0;
+    for (int k = 1; k < DT_BALUN_N; k++) if (bb[k].ok && bb[k].loss < bb[kb].loss) kb = k;
+    p = dt_cat(msg, "Best: ");
+    p = dt_fmt_fixed(p, bb[kb].loss, 2); p = dt_cat(p, " dB on "); p = dt_cat(p, dt_bands[dt_balun_band[kb]].name);
+    dt_cat(p, ". Under 0.3 dB is excellent, over 2 dB poor.");
+  }
+}
+
+static void dt_tp_model(void) {
+  static char big[16], unit[16], head[32], sub[40], val[DT_LIST_MAX][12], val2[DT_LIST_MAX][8], xv[3][32];
+  M.tp_ready = dt_tp_ready();
+  M.tp_have = U.tp_have;
+  M.screen = U.view == V_CHOKE ? DT_SCR_CHOKE : U.view == V_LOSS ? DT_SCR_LOSS : DT_SCR_FILTER;
+  M.title = U.view == V_CHOKE ? "CHOKE CHECK" : U.view == V_LOSS ? "LOSS / GAIN" : "FILTER CHECK";
+  if (!M.tp_ready) {                               // the leads are not set up yet: that comes first
+    M.tp_msg = U.view == V_CHOKE ? "Choke Check measures a choke clipped between PORT 1 and PORT 2. First, a 30-second set-up zeroes out your clip leads."
+             : U.view == V_LOSS  ? "Loss / Gain measures a part connected between PORT 1 and PORT 2. First, a 30-second set-up zeroes out your cable or leads."
+                                 : "Filter Check measures a filter connected between PORT 1 and PORT 2. First, a 30-second set-up zeroes out your cables.";
+    dt_set_keys("MENU", "SET UP", NULL, NULL);
+    M.key_wide_last = 1;
+    return;
+  }
+  bool floor = (tp_flags() & TP_HAVE_FLOOR) != 0;
+  M.tp_head = head; M.tp_big = big; M.tp_unit = unit; M.tp_sub = sub;
+  big[0] = unit[0] = sub[0] = 0;
+  static const char clip_msg[] = "Too strong for PORT 2 at some frequencies: readings there are off. An attenuator in line fixes it.";
+  if (U.view == V_CHOKE) {
+    int sel = U.tp_cband < DT_CHOKE_N ? U.tp_cband : 0;
+    M.band = dt_bands[dt_choke_band[sel]].name;
+    char *p = dt_cat(head, "CHOKING ON "); dt_cat(p, M.band);
+    bool held = U.tp_hold == V_CHOKE;
+    dt_set_keys("MENU", DT_KEY_DOWN, DT_KEY_UP, "SET UP");      // the way out first, the main action last
+    M.keys[4] = held ? "CLEAR" : "HOLD";
+    M.tp_n = DT_CHOKE_N; M.tp_sel = sel;
+    M.f0 = DT_CHOKE_F0; M.f1 = DT_CHOKE_F1;
+    for (int k = 0; k < DT_CHOKE_N; k++) M.tp_l[k] = dt_bands[dt_choke_band[k]].name;
+    if (!U.tp_have) return;
+    int open = 0, shorted = 0;
+    for (int k = 0; k < DT_CHOKE_N; k++) {          // nothing clipped in, or the reds joined?
+      dt_choke_t c;
+      dt_choke_at(dt_band_center(dt_choke_band[k]), &c);
+      open += c.lim || c.z > 100000.0f;
+      shorted += c.z < 5.0f;
+    }
+    bool odd = open == DT_CHOKE_N || shorted == DT_CHOKE_N;
+    for (int k = 0; k < DT_CHOKE_N; k++) {
+      dt_choke_t c;
+      dt_choke_at(dt_band_center(dt_choke_band[k]), &c);
+      int st = dt_choke_stars(c.z);
+      char *q = val[k];
+      if (c.lim) *q++ = '>';
+      dt_fmt_kohm(q, c.z);
+      M.tp_l[k] = dt_bands[dt_choke_band[k]].name; M.tp_v[k] = val[k];
+      M.tp_c[k] = odd ? 3 : st >= 4 ? 1 : st >= 3 ? 0 : 2;
+      if (k != sel) continue;
+      // The hero: |Z| big, its rating, and whether the choke is resistive (R > |X|: it can't resonate away).
+      // (The big digits have no '>': a reading at the setup's limit says AT LEAST in the caption.)
+      if (c.lim) dt_cat(head + strlen(head), ": AT LEAST");
+      if (c.z < 999.5f) { dt_fmt_uint(big, (uint32_t)(c.z + 0.5f)); strcpy(unit, OHM); }
+      else { dt_fmt_fixed(big, c.z / 1000.0f, c.z < 9950.0f ? 1 : 0); strcpy(unit, "k" OHM); }
+      if (odd) {
+        M.tp_tag = open == DT_CHOKE_N ? "NOTHING?" : "SHORTED?"; M.tp_tag_c = 2;
+      } else {
+        M.tp_tag = dt_choke_word[st]; M.tp_tag_c = st >= 4 ? 1 : st >= 3 ? 0 : 2;
+        M.tp_stars = st;
+      }
+      if (held) { q = dt_cat(sub, "was "); q = dt_fmt_kohm(q, powf10_k(dt_hold_b[k])); dt_cat(q, " " OHM); }
+      else if (c.lim) strcpy(sub, "past what the setup reads");
+      else {
+        float ax = c.x < 0 ? -c.x : c.x;
+        q = dt_cat(sub, "R "); q = dt_fmt_kohm(q, c.r > 0 ? c.r : 0);
+        dt_cat(q, c.r > ax ? " " OHM ": resistive" : " " OHM ": mostly reactive");
+      }
+    }
+    if (shorted == DT_CHOKE_N) { M.tp_msg = "Reads as the red clips joined (that's the THRU). Clip the choke in between them."; M.tp_msg_warn = 1; }
+    else if (open == DT_CHOKE_N) { M.tp_msg = "Reads as nothing at all between the red clips. Is the choke clipped in?"; M.tp_msg_warn = 1; }
+    // Chart: |Z| from 1 to 60 MHz on log scales, with the setup's limit, and the resistive part (64 points)
+    M.chart_n = DT_CHART_MAX;
+    float k_ln = logf((float)DT_CHOKE_F1 / DT_CHOKE_F0) / (DT_CHART_MAX - 1);
+    int pk = 0;
+    for (int i = 0; i < DT_CHART_MAX; i++) {
+      dt_choke_t c;
+      dt_choke_at((freq_t)(DT_CHOKE_F0 * expf(i * k_ln)), &c);
+      M.ca[i] = c.z; M.cb[i] = c.zlim;
+      if (c.z > M.ca[pk]) pk = i;
+    }
+    M.curve_n = DT_CURVE_MAX;
+    for (int i = 0; i < DT_CURVE_MAX; i++) {
+      dt_choke_t c;
+      dt_choke_at((freq_t)(DT_CHOKE_F0 * expf(i * k_ln * (DT_CHART_MAX - 1) / (DT_CURVE_MAX - 1))), &c);
+      M.curve[i] = c.lim || c.r < 0 ? 0 : c.r;
+    }
+    if (held) M.tp_hold = dt_hold_c;
+    if (!odd && floor) {                             // where the choke is best: its peak
+      static char pmsg[72];
+      char *q = dt_cat(pmsg, "Best: ");
+      q = dt_fmt_kohm(q, M.ca[pk]); q = dt_cat(q, " " OHM " at ");
+      q = dt_fmt_mhz(q, (freq_t)(DT_CHOKE_F0 * expf(pk * k_ln))); q = dt_cat(q, " MHz. 5k and up: excellent, under 500: poor.");
+      M.tp_msg = pmsg;
+    }
+    if (tp_clips()) { M.tp_msg = clip_msg; M.tp_msg_warn = 1; }
+    M.mk_f = dt_band_center(dt_choke_band[sel]);
+    return;
+  }
+  if (U.view == V_LOSS) {
+    int sel = U.tp_lband < DT_LOSS_N ? U.tp_lband : 0;
+    M.band = dt_bands[dt_loss_band[sel]].name;
+    dt_set_keys("MENU", DT_KEY_DOWN, DT_KEY_UP, "SET UP");
+    M.keys[4] = U.tp_pair ? "PAIR ON" : "PAIR";
+    M.key_plain_last = !U.tp_pair;                 // a switch: lit only when on
+    M.tp_n = DT_LOSS_N; M.tp_sel = sel;
+    char *p = dt_cat(head, "LOSS ON "); dt_cat(p, M.band);
+    for (int k = 0; k < DT_LOSS_N; k++) M.tp_l[k] = dt_bands[dt_loss_band[k]].name;
+    if (!U.tp_have) return;
+    for (int k = 0; k < DT_LOSS_N; k++) {
+      freq_t f = dt_band_center(dt_loss_band[k]);
+      float l = dt_tp_loss_at(f), fl = dt_floor_db(f);
+      bool under = fl < 0 && -dt_s21_db_at(f) > -fl - 1.0f;   // within 1 dB of the floor: at least this much
+      char *q = val[k];
+      if (under) { *q++ = '>'; l = U.tp_pair ? -fl / 2 : -fl; }
+      if (l < -0.05f) { *q++ = '+'; q = dt_fmt_fixed(q, -l, -l < 10 ? 2 : 1); }   // gain
+      else q = dt_fmt_fixed(q, l < 0 ? 0 : l, l < 10 ? 2 : 1);
+      dt_cat(q, " dB");
+      float pct = 100.0f * expf(-0.23025851f * l);   // 10^(-dB / 10)
+      if (l < -0.05f) strcpy(val2[k], "gain");
+      else { q = dt_fmt_uint(val2[k], (uint32_t)(pct + 0.5f)); dt_cat(q, "%"); }
+      M.tp_l[k] = dt_bands[dt_loss_band[k]].name; M.tp_v[k] = val[k]; M.tp_v2[k] = val2[k];
+      M.tp_c[k] = l < -0.05f || l <= 1.0f ? 1 : l <= 3.0f ? 0 : 2;
+      if (k != sel) continue;
+      if (l < -0.05f) {
+        p = dt_cat(head, "GAIN ON "); dt_cat(p, M.band);
+        dt_fmt_fixed(big, -l, -l < 10 ? 2 : 1);
+        M.tp_tag = "GAIN"; M.tp_tag_c = 1;
+        strcpy(sub, "more comes out than goes in");
+      } else {
+        if (under) { p = dt_cat(head, "LOSS ON "); p = dt_cat(p, M.band); dt_cat(p, ": OVER"); }
+        dt_fmt_fixed(big, l < 0 ? 0 : l, l < 10 ? 2 : 1);
+        M.tp_tag = l <= 1.0f ? "GOOD" : l <= 3.0f ? "OK" : "HIGH"; M.tp_tag_c = l <= 1.0f ? 1 : l <= 3.0f ? 0 : 2;
+        q = dt_fmt_uint(sub, (uint32_t)(pct + 0.5f)); dt_cat(q, U.tp_pair ? "% through each one" : "% of the power gets through");
+      }
+      strcpy(unit, "dB");
+    }
+    // A cable? Its delay, and its length as the coax type set in Cable Check
+    int n = 0;
+    float d = dt_tp_delay();
+    M.tp_xl[n] = "DELAY";
+    if (d > 0) { char *q = dt_fmt_fixed(xv[n], d * 1e9f, d < 10e-9f ? 2 : 1); dt_cat(q, " ns one way"); M.tp_xv[n] = xv[n]; n++; }
+    else M.tp_xv[n++] = "-";
+    if (d > 0) {
+      bool feet = !(DT_CFG_FLAGS & DT_FLAG_METRES);
+      float vf = dt_vf_on() ? dt_vf_hh() / 100.0f : dt_coax[DT_COAX_IDX].vf;
+      float len = DT_C_MPS * vf * d * (feet ? 3.28084f : 1.0f);
+      char *q = dt_fmt_fixed(xv[n], len, len < 10 ? 2 : 1); q = dt_cat(q, feet ? " ft of " : " m of ");
+      dt_cat(q, dt_vf_on() ? "VF custom" : dt_coax[DT_COAX_IDX].name);
+      M.tp_xl[n] = "IF IT'S COAX"; M.tp_xv[n] = xv[n]; n++;
+    }
+    M.tp_xn = n;
+    M.tp_msg = U.tp_pair ? "PAIR is on: each of two parts, back to back." : NULL;
+    if (tp_clips()) { M.tp_msg = clip_msg; M.tp_msg_warn = 1; }
+    return;
+  }
+  // Filter Check
+  bool held = U.tp_hold == V_FILTER && U.tp_hold_zoom == U.tp_zoom && (!U.tp_zoom || U.tp_hold_zc == U.tp_zc);
+  dt_set_keys("MENU", U.tp_zoom == 2 ? "WIDE" : "ZOOM", U.tp_scale ? "FULL" : "TOP", "SET UP");   // (key font: capitals)
+  M.keys[4] = U.tp_hold == V_FILTER ? "CLEAR" : "HOLD";
+  M.tp_scale = U.tp_scale;
+  M.tp_zoom = U.tp_zoom;
+  M.f0 = dt_ff(0); M.f1 = dt_ff(TP_N - 1);
+  if (U.tp_zoom) M.band = U.tp_zoom == 1 ? "ZOOM 30%" : "ZOOM 6%";
+  strcpy(head, "MARKER");
+  M.tp_top = U.tp_scale ? 1 : 0; M.tp_bot = M.tp_top - (U.tp_scale ? 12 : 80);
+  if (!U.tp_have) return;
+  dt_filter_t r;
+  dt_filter_analyze(&r);
+  M.chart_n = DT_CHART_MAX;                         // every other grid point: 101 of 201
+  for (int k = 0; k < DT_CHART_MAX; k++) {
+    M.ca[k] = dt_db(measured[1][2 * k]);
+    float fl = tp_floor(U.tp_zoom ? tp_index(dt_ff(2 * k)) : 2 * k);
+    M.cb[k] = fl > 0 ? 20.0f * log10f(fl) : 0;
+  }
+  float top = r.best > 0 ? ceilf(r.best / (U.tp_scale ? 1 : 10)) * (U.tp_scale ? 1 : 10) : 0;
+  M.tp_top = top + (U.tp_scale ? 1 : 0); M.tp_bot = M.tp_top - (U.tp_scale ? 12 : 80);
+  if (!U.tp_mk_set) {                               // until moved, the marker sits where the filter's edge is
+    freq_t f = r.type == DT_FT_LOW ? r.hi : r.type == DT_FT_HIGH ? r.lo : r.type == DT_FT_NOTCH ? r.notch_f :
+               r.type == DT_FT_BAND ? (freq_t)sqrtf((float)r.lo * (float)r.hi) : r.best_f;
+    U.tp_mk = (uint8_t)((tp_index(f) + 1) / 2);
+  }
+  if (U.tp_mk >= DT_CHART_MAX) U.tp_mk = DT_CHART_MAX - 1;
+  M.mk = U.tp_mk; M.mk_f = dt_ff(2 * U.tp_mk);
+  char *p = dt_fmt_freq(big, M.mk_f);
+  (void)p;
+  { float v = M.ca[M.mk]; p = dt_fmt_fixed(unit, v, v > -10 && v < 10 ? 1 : 0); dt_cat(p, " dB"); }
+  M.tp_tag_c = M.ca[M.mk] > r.best - 3 ? 1 : M.ca[M.mk] > r.best - 20 ? 0 : 2;
+  if (held) {
+    static char was[20];
+    M.tp_hold = dt_hold_c;
+    p = dt_cat(was, "WAS "); p = dt_fmt_fixed(p, dt_hold_c[M.mk] / 100.0f, 1); dt_cat(p, " dB");
+    M.tp_was = was;
+  }
+  static const char *const tn[] = {"BLOCKS EVERYTHING", "PASSES EVERYTHING", "LOW-PASS", "HIGH-PASS", "BAND-PASS", "BAND-STOP"};
+  p = dt_cat(sub, tn[r.type]);
+  if (r.type == DT_FT_LOW)  { p = dt_cat(p, ": CUTOFF "); p = dt_fmt_mhz(p, r.hi); dt_cat(p, " MHz"); }
+  if (r.type == DT_FT_HIGH) { p = dt_cat(p, ": CUTOFF "); p = dt_fmt_mhz(p, r.lo); dt_cat(p, " MHz"); }
+  int n = 0;
+  if (r.type == DT_FT_BLOCKS) {
+    M.tp_msg = "Nothing gets through. Is the filter connected to both ports?"; M.tp_msg_warn = 1;
+  } else {
+    p = xv[0];
+    if (r.type == DT_FT_NOTCH) { p = dt_fmt_fixed(p, r.notch, 0); p = dt_cat(p, " dB at "); p = dt_fmt_mhz(p, r.notch_f); dt_cat(p, " MHz"); M.tp_xl[n] = "BLOCKS"; }
+    else {
+      bool lo_edge = r.lo <= M.f0, hi_edge = r.hi >= M.f1;
+      if (lo_edge && hi_edge) p = dt_cat(p, "all of this span");
+      else {
+        if (lo_edge) p = dt_cat(p, "up to ");
+        else if (!hi_edge) { p = dt_fmt_mhz(p, r.lo); p = dt_cat(p, " " NDASH " "); }
+        else p = dt_cat(p, "from ");
+        p = dt_fmt_mhz(p, lo_edge || !hi_edge ? r.hi : r.lo); dt_cat(p, " MHz");
+      }
+      M.tp_xl[n] = "PASSES";
+    }
+    M.tp_xv[n++] = xv[0];
+    p = dt_fmt_fixed(xv[1], r.best > 0 ? r.best : -r.best, 2); p = dt_cat(p, r.best > 0 ? " dB gain at " : " dB at "); p = dt_fmt_mhz(p, r.best_f); dt_cat(p, " MHz");
+    M.tp_xl[n] = r.best > 0 ? "MOST GAIN" : "LEAST LOSS"; M.tp_xv[n++] = xv[1];
+  }
+  M.tp_xn = n;
+  if (tp_clips()) { M.tp_msg = clip_msg; M.tp_msg_warn = 1; }
+}
+#endif
 
 static void dt_build_model(void) {
   memset(&M, 0, sizeof M);
@@ -510,7 +1216,11 @@ static void dt_build_model(void) {
       if (n) { char *p = dt_fmt_uint(cnt, n); strcpy(p, " saved"); M.items[M_SAVED].value = cnt; }
       else M.items[M_SAVED].value = "none"; }
     M.items[M_SWR].value = dt_band >= 0 ? dt_bands[dt_band].name : NULL;
+#ifdef DT_2PORT
+    M.items[M_ADV].value = "charts, port 2";
+#else
     M.items[M_ADV].value = "charts, coax";
+#endif
     M.items[M_CAL].value = !any_cal ? "START HERE" : dt_cal_state() == 1 ? "OK" : "NEEDED";
     M.items[M_CAL].value_good = any_cal && dt_cal_state() == 1;
     M.items[M_CAL].value_warn = !M.items[M_CAL].value_good;
@@ -526,12 +1236,22 @@ static void dt_build_model(void) {
     break;
   }
   case V_ADV: {
+#ifdef DT_2PORT
+    static const char *const labels[A_COUNT] = {"Smith Chart", "R + jX Chart", "Coax Test", "Choke Check", "Balun Check", "Loss / Gain", "Filter Check"};
+#else
     static const char *const labels[A_COUNT] = {"Smith Chart", "R + jX Chart", "Coax Test"};
+#endif
     M.screen = DT_SCR_MENU; M.title = "ADVANCED"; M.numbered = 1;
     M.cal = dt_cal_state();
     for (int i = 0; i < A_COUNT; i++) M.items[i].label = labels[i];
     M.items[A_SMITH].value = M.items[A_RX].value = dt_band >= 0 ? dt_bands[dt_band].name : NULL;
     M.items[A_COAXT].value = "Z0, VF";
+#ifdef DT_2PORT
+    for (int i = A_CHOKE; i <= A_FILTER; i++) {
+      M.items[i].value = dt_tp_ready() ? "ports 1 + 2" : "SET UP";
+      M.items[i].value_warn = !dt_tp_ready();
+    }
+#endif
     M.n_items = A_COUNT;
     M.note = dt_adv_notes[U.sel < A_COUNT ? U.sel : 0];
     dt_set_keys("MENU", "UP", "DOWN", "OPEN");
@@ -635,6 +1355,14 @@ static void dt_build_model(void) {
 #endif
     M.n_items = DT_CAL_PRESETS;
     if (dt_band >= 0) { M.items[DT_CAL_PRESETS].label = "This band only"; M.items[DT_CAL_PRESETS].value = dt_bands[dt_band].name; M.n_items = DT_CAL_PRESETS + 1; }
+#ifdef DT_2PORT
+    M.items[M.n_items].label = "PORT 2 set-up";
+    M.items[M.n_items].value = dt_tp_ready() ? "done" : "2-port tests";
+    M.items[M.n_items].value_good = dt_tp_ready();
+    if (U.sel == M.n_items) M.note = "Zeroes your cable or clip leads for the PORT 2 tests (Advanced): ports joined, then apart.";
+    M.n_items++;
+    if (U.sel + 1 != M.n_items)
+#endif
     M.note = "You need the OPEN, SHORT and LOAD from the kit. Takes about a minute, and every band in the range is then ready to measure.";
     dt_set_keys("MENU", "UP", "DOWN", "START");
     break;
@@ -699,6 +1427,10 @@ static void dt_build_model(void) {
     M.items[S_DFU].label = "Firmware update";       M.items[S_DFU].value = U.dfu_armed ? "press again" : "DFU mode";
     M.items[S_DFU].value_warn = U.dfu_armed;
     M.items[S_ABOUT].label = "About";
+#ifdef DT_2PORT
+    { static const char *const pn[TP_P2_PATHS] = {"path A", "path B", "path C"};
+      M.items[S_P2TEST].label = "Port 2 test";      M.items[S_P2TEST].value = pn[tp_p2_path()]; }
+#endif
     M.n_items = S_COUNT;
     M.note = U.sel == S_BACKUP || U.sel == S_RESTORE
            ? "Calibrations go to the card's DIPSTICK folder, one file per slot. Restore puts them back."
@@ -707,6 +1439,9 @@ static void dt_build_model(void) {
            : U.sel == S_REF ? "75 " OHM " for TV coax and 75 " OHM " antennas. Calibrate with the usual 50 " OHM " LOAD."
            : U.sel == S_ITU ? "IARU Region 1 Europe/Africa, 2 Americas, 3 Asia-Pacific. Sets Antenna Check MODE targets and band edges."
            : U.sel == S_TOUCH ? "Use the stylus or a fingernail, not a fingertip. A fingertip gives a rough calibration, and taps then land a little off."
+#ifdef DT_2PORT
+           : U.sel == S_P2TEST ? "Checks that PORT 2 hears PORT 1. Try it if Choke Check or Loss / Gain read nothing at all."
+#endif
 #if defined(DT_FV2)
            : "CHANGE steps through each setting. Jog direction swaps what the left and right keys do.";
 #elif defined(DT_V2)
@@ -860,6 +1595,66 @@ static void dt_build_model(void) {
     dt_set_keys("BACK", NULL, NULL, NULL);
     break;
   }
+#ifdef DT_2PORT
+  case V_CHOKE: case V_LOSS: case V_FILTER:
+    dt_tp_model();
+    break;
+  case V_BALUN:
+    dt_balun_model();
+    break;
+  case V_TPSETUP: {
+    static char b0[24], b1[24], b2[24];
+    M.screen = DT_SCR_TPSETUP; M.title = "PORT 2 SET-UP";
+    M.tp_step = U.tp_step; M.tp_busy = U.tp_busy; M.tp_floor_skipped = U.tp_skipped;
+    M.tp_msg = U.tp_err == TP_ERR_NODATA ? "The receiver gave no reading. Switch off and on, and try again." :
+               U.tp_clip ? "The THRU is too strong for PORT 2: losses under 1 dB will read high. A 10 dB attenuator in one lead (then set up again) fixes it." : NULL;
+    M.tp_msg_warn = M.tp_msg != NULL;
+    if (U.tp_step == 2) {                            // what the setup can measure, in words
+      float sep = tp_sep_db();
+      M.tp_n = 0;
+      M.tp_l[M.tp_n] = "LEADS"; M.tp_v[M.tp_n] = "zeroed"; M.tp_c[M.tp_n++] = 1;
+      if (U.tp_skipped || !(tp_flags() & TP_HAVE_FLOOR)) {
+        M.tp_l[M.tp_n] = "FLOOR"; M.tp_v[M.tp_n] = "skipped"; M.tp_c[M.tp_n++] = 3;
+      } else {
+        float fl = dt_floor_db(1900000);
+        char *p = dt_cat(b0, "chokes to "); p = dt_fmt_kohm(p, fl < 0 ? 100.0f * (expf(-0.11512925f * fl) - 1.0f) : 0); dt_cat(p, OHM);
+        M.tp_l[M.tp_n] = "AT 160m"; M.tp_v[M.tp_n] = b0; M.tp_c[M.tp_n++] = 0;
+        p = dt_cat(b1, "losses to "); p = dt_fmt_fixed(p, -dt_floor_db(146000000), 0); dt_cat(p, " dB");
+        M.tp_l[M.tp_n] = "AT 2m"; M.tp_v[M.tp_n] = b1; M.tp_c[M.tp_n++] = 0;
+        p = dt_fmt_fixed(b2, sep, 0); dt_cat(p, " dB under THRU");
+        M.tp_l[M.tp_n] = "FLOOR"; M.tp_v[M.tp_n] = b2; M.tp_c[M.tp_n++] = sep < 15 ? 2 : 0;
+        if (sep < 15) {
+          M.tp_msg = "PORT 2 reads about the same joined and apart. Check the clips (red to red), then AGAIN. Still the same? Settings > Port 2 test.";
+          M.tp_msg_warn = 1;
+        }
+      }
+    }
+    M.key_wide_last = 1;
+    if (U.tp_busy)            dt_set_keys("BACK", "MEASURING", NULL, NULL);
+    else if (U.tp_step == 0)  dt_set_keys("BACK", "MEASURE", NULL, NULL);
+    else if (U.tp_step == 1)  { dt_set_keys("BACK", "SKIP", "MEASURE", NULL); M.key_wide_last = 0; }
+    else                      { dt_set_keys("BACK", "AGAIN", "DONE", NULL); M.key_wide_last = 0; }
+    break;
+  }
+  case V_P2TEST: {
+    static const char *const lbl[2 + TP_P2_PATHS] = {"Reference", "PORT 1", "PORT 2, path A", "PORT 2, path B", "PORT 2, path C"};
+    static char lv[2 + TP_P2_PATHS][24];
+    const float *db = tp_probe_levels();
+    M.screen = DT_SCR_LIST; M.title = "PORT 2 TEST";
+    for (int i = 0; i < 2 + TP_P2_PATHS; i++) {
+      M.items[i].label = lbl[i];
+      if (!U.tp_have) { M.items[i].value = "-"; continue; }
+      char *p = dt_fmt_fixed(lv[i], db[i], 1); p = dt_cat(p, " dB");
+      if (tp_probe_clips()[i]) { dt_cat(p, "  CLIPS"); M.items[i].value_warn = 1; }
+      else if (i >= 2 && i - 2 == tp_p2_path()) dt_cat(p, "  IN USE");   // plain colour: thin green read badly on a Rev.C screen
+      M.items[i].value = lv[i];
+    }
+    M.n_items = 2 + TP_P2_PATHS;
+    M.note = "Join PORT 1 to PORT 2 with a cable, then take it off: the path IN USE should drop 30 dB or more (a Rev.C drops about 65). USE picks a path.";
+    dt_set_keys("BACK", "UP", "DOWN", "USE");
+    break;
+  }
+#endif
   case V_KEYPAD:
     M.screen = DT_SCR_KEYPAD; M.title = U.kp_target ? "ENTER TARGET" : "ENTER FREQUENCY";
     M.kp_text = U.kp;
@@ -941,6 +1736,17 @@ bool dt_ui_draw(uint16_t redraw) {
       DT_LOG("alive act%d v%d sweeps%u renders%u flushes%u", U.active, U.view, dt_dbg_sweeps, dt_dbg_renders, dt_dbg_flushes); } }
 #endif
   if (!U.active) return false;
+#ifdef DT_2PORT
+  if (redraw & REDRAW_PLOT) {            // a two-port pass (or Port 2 test reading) is not an S11 sweep
+    static uint16_t seen;
+    uint16_t n = tp_passes();
+    if (n != seen) {
+      seen = n;
+      redraw &= (uint16_t)~REDRAW_PLOT;
+      if (dt_tp_view(U.view) || U.view == V_P2TEST) { U.tp_have = 1; U.dirty = true; }
+    }
+  }
+#endif
   if (redraw & REDRAW_PLOT) {            // a sweep finished
     dt_analyze(&U.res);
     U.have = true;
@@ -1356,7 +2162,12 @@ static int dt_list_len(void) {
     case V_MULTI:     return U.multi_n;
     case V_GROUPS:    return DT_GROUPS;
     case V_BANDS:     return dt_groups[U.group].count;
+#ifdef DT_2PORT
+    case V_CAL_SETUP: return (dt_band >= 0 ? DT_CAL_PRESETS + 1 : DT_CAL_PRESETS) + 1;   // + the PORT 2 set-up
+    case V_P2TEST:    return 2 + TP_P2_PATHS;
+#else
     case V_CAL_SETUP: return dt_band >= 0 ? DT_CAL_PRESETS + 1 : DT_CAL_PRESETS;
+#endif
     case V_SETTINGS:  return S_COUNT;
     case V_SAVED:     return dt_saved_count();
   }
@@ -1419,6 +2230,31 @@ static void dt_cx_use_vf(void) {
   dt_go(V_CABLE, 0);
 }
 
+#ifdef DT_2PORT
+// The PORT 2 set-up: back to where it was opened from
+static void dt_tp_leave(void) {
+  if (U.tp_from == V_CAL_SETUP) dt_go(V_CAL_SETUP, dt_band >= 0 ? DT_CAL_PRESETS + 1 : DT_CAL_PRESETS);   // its row
+  else if (dt_tp_view(U.tp_from)) dt_go(U.tp_from, 0);
+  else dt_go(V_ADV, A_CHOKE);
+}
+// MEASURE (THRU, then FLOOR) and DONE
+static void dt_tp_main(void) {
+  if (U.tp_busy) return;
+  if (U.tp_step >= 2) { dt_tp_leave(); return; }
+  U.tp_busy = 1; U.tp_err = 0;
+  if (U.tp_step == 0) U.tp_clip = 0;
+  dt_render();                                     // show "measuring" first
+  int r = tp_zero(U.tp_step);
+  if (r == TP_WARN_CLIP) U.tp_clip = 1;
+  U.tp_busy = 0;
+  last_button = 0;
+  U.have = false;                                  // the set-up used the sweep buffers
+  if (r == TP_ERR_NODATA) U.tp_err = (uint8_t)r;
+  else { U.tp_step++; if (U.tp_step == 2) U.tp_skipped = 0; }
+  U.dirty = true;
+}
+#endif
+
 static void dt_back(void) {
   switch (U.view) {
     case V_MENU:      dt_go(V_CHECK, 0); break;
@@ -1439,6 +2275,18 @@ static void dt_back(void) {
       else             dt_go(V_MENU, M_SWR);
       break;
     case V_ADV:       dt_go(V_MENU, M_ADV); break;
+#ifdef DT_2PORT
+    case V_CHOKE:     dt_go(V_ADV, A_CHOKE); break;
+    case V_BALUN:     dt_go(V_ADV, A_BALUN); break;
+    case V_LOSS:      dt_go(V_ADV, A_LOSS); break;
+    case V_FILTER:    dt_go(V_ADV, A_FILTER); break;
+    case V_TPSETUP:
+      if (U.tp_busy) break;
+      if (U.tp_step == 1) { U.tp_step = 0; U.dirty = true; break; }      // back to the THRU step
+      dt_tp_leave();
+      break;
+    case V_P2TEST:    dt_go(V_SETTINGS, S_P2TEST); break;
+#endif
     case V_CABLE:
       if (U.vf_edit) { U.vf_edit = 0; U.vf_err = 0; U.dirty = true; break; }
       if (U.cab_pick) { dt_coax_close(); break; }
@@ -1730,6 +2578,12 @@ static void dt_select(void) {
   case V_ADV:
     if (U.sel == A_COAXT) { U.cx_step = 0; U.cx_err = 0; if (!U.cx_lstep) U.cx_lstep = 1; dt_go(V_COAXT, 0); }
     else if (U.sel < A_COAXT) { U.chart_adv = 1; dt_chart_open(DT_CHART_SMITH + U.sel - A_SMITH); }
+#ifdef DT_2PORT
+    else if (U.sel == A_CHOKE)  dt_tp_open(V_CHOKE);
+    else if (U.sel == A_BALUN)  dt_tp_open(V_BALUN);
+    else if (U.sel == A_LOSS)   dt_tp_open(V_LOSS);
+    else if (U.sel == A_FILTER) dt_tp_open(V_FILTER);
+#endif
     break;
   case V_MULTI:
     if (U.sel < U.multi_n) dt_open_band(dt_groups[U.multi_group].first + U.sel);
@@ -1743,7 +2597,28 @@ static void dt_select(void) {
     break;
   }
   case V_BANDS:     dt_open_band(dt_groups[U.group].first + U.sel); break;
+#ifdef DT_2PORT
+  case V_CAL_SETUP: if (U.sel + 1 == dt_list_len()) dt_tp_setup(); else dt_cal_begin(U.sel); break;
+  case V_CHOKE: case V_LOSS:                       // middle key: the next band (the set-up while there is none)
+    if (!dt_tp_ready()) dt_tp_setup();
+    else dt_move(1);
+    break;
+  case V_BALUN:
+    if (!dt_tp_ready()) dt_tp_setup();
+    else if (U.bl_slot < 0) dt_go(V_CAL_SETUP, 0);
+    else dt_move(1);
+    break;
+  case V_FILTER:
+    if (!dt_tp_ready()) dt_tp_setup();
+    else dt_tp_zoom();
+    break;
+  case V_TPSETUP: dt_tp_main(); break;
+  case V_P2TEST:
+    if (U.sel >= 2 && U.sel < 2 + TP_P2_PATHS) { tp_set_p2_path(U.sel - 2); U.dirty = true; }
+    break;
+#else
   case V_CAL_SETUP: dt_cal_begin(U.sel); break;
+#endif
   case V_CAL_STEP:  if (!U.cal_busy) dt_cal_measure(); break;
   case V_CAL_DONE:  dt_open_check(); break;
   case V_SETTINGS:
@@ -1778,6 +2653,9 @@ static void dt_select(void) {
         if (!U.sd_armed) { U.sd_armed = 1; U.sd_msg = NULL; U.dirty = true; return; }   // first press asks
         U.sd_armed = 0; dt_sd_result(dt_sd_restore(0), " restored"); U.dirty = true; return;
       case S_ABOUT:  dt_go(V_ABOUT, 0); return;
+#ifdef DT_2PORT
+      case S_P2TEST: dt_go(V_P2TEST, 2 + tp_p2_path()); return;
+#endif
     }
     dt_save_config();
     U.dirty = true;
@@ -1804,6 +2682,23 @@ static void dt_select(void) {
 
 static void dt_move(int dir) {
   if (U.view == V_TUNE) { dt_tune_move(dir); return; }
+#ifdef DT_2PORT
+  if (U.view == V_CHOKE || U.view == V_LOSS || U.view == V_BALUN) {   // left and right pick the band
+    if (!dt_tp_ready()) return;
+    uint8_t *b = U.view == V_CHOKE ? &U.tp_cband : U.view == V_LOSS ? &U.tp_lband : &U.bl_band;
+    int n = U.view == V_CHOKE ? DT_CHOKE_N : U.view == V_LOSS ? DT_LOSS_N : DT_BALUN_N;
+    *b = (uint8_t)((*b + n + (dir > 0 ? 1 : -1)) % n);
+    U.dirty = true;
+    return;
+  }
+  if (U.view == V_FILTER) {                        // left and right move the marker
+    int mk = U.tp_mk + dir;
+    if (mk >= 0 && mk < DT_CHART_MAX) U.tp_mk = (uint8_t)mk;
+    U.tp_mk_set = 1; U.dirty = true;
+    return;
+  }
+  if (U.view == V_TPSETUP) return;
+#endif
   if (U.view == V_COAXT) {                         // jog sets the real length
     if (U.cx_step != 0) return;
     int v = U.cx_len10 + (dir > 0 ? 1 : -1) * dt_cx_steps[U.cx_lstep % 3];
@@ -1946,6 +2841,51 @@ static void dt_key(int k) {
   case V_CABLE_TBL:
     if (k == 0) dt_back();
     break;
+#ifdef DT_2PORT
+  case V_BALUN:                                    // MENU, down, up, SET UP, PAIR (MENU, SET UP or CALIBRATE first)
+    if (k == 0) { dt_back(); break; }
+    if (!dt_tp_ready()) { if (k == 1) dt_tp_setup(); break; }
+    if (U.bl_slot < 0) { if (k == 1) dt_go(V_CAL_SETUP, 0); break; }   // HF ALL's row
+    if (k == 1) dt_move(-1);
+    if (k == 2) dt_move(1);
+    if (k == 3) dt_tp_setup();
+    if (k == 4) { U.bl_pair ^= 1; U.dirty = true; }
+    break;
+  case V_CHOKE: case V_LOSS: case V_FILTER:
+    // keys[] lists the way out first and the main action last (see soft_keys)
+    if (k == 0) { dt_back(); break; }              // MENU
+    if (!dt_tp_ready()) {                          // MENU, SET UP
+      if (k == 1) dt_tp_setup();
+      break;
+    }
+    if (k == 3) { dt_tp_setup(); break; }          // SET UP
+    if (U.view == V_FILTER) {                      // MENU, ZOOM, TOP, SET UP, HOLD
+      if (k == 1) dt_tp_zoom();
+      if (k == 2) { U.tp_scale ^= 1; U.dirty = true; }
+      if (k == 4) dt_tp_hold();
+      break;
+    }
+    if (k == 1) dt_move(-1);                       // MENU, down, up, SET UP, HOLD or PAIR
+    if (k == 2) dt_move(1);
+    if (k == 4) {
+      if (U.view == V_CHOKE) dt_tp_hold();
+      else { U.tp_pair ^= 1; U.dirty = true; }
+    }
+    break;
+  case V_TPSETUP:
+    if (U.tp_busy) break;
+    if (k == 0) { dt_back(); break; }              // BACK
+    if (U.tp_step == 1) {                          // BACK, SKIP, MEASURE
+      if (k == 1) { U.tp_skipped = 1; U.tp_step = 2; U.dirty = true; }
+      if (k == 2) dt_tp_main();
+    } else if (U.tp_step == 2) {                   // BACK, AGAIN, DONE
+      if (k == 1) { U.tp_step = 0; U.tp_skipped = 0; U.tp_err = 0; U.dirty = true; }
+      if (k == 2) dt_tp_main();
+    } else {                                       // BACK, MEASURE
+      if (k == 1) dt_tp_main();
+    }
+    break;
+#endif
   case V_KEYPAD:
     if (k == 0) dt_back();
     else if (U.kp_target) {                        // BACK, RESET, kHz, MHz
@@ -2059,6 +2999,19 @@ static void dt_touch(int lx, int ly) {
     if (y >= DT_CABLE_COAX_Y && y < DT_CABLE_COAX_Y + DT_CHECK_ROW_H) { dt_coax_open(); return; }
   }
   if (U.view == V_KEYPAD) { char c = dt_kp_key_at(x, y); if (c) dt_kp_press(c); }
+#ifdef DT_2PORT
+  if (dt_tp_view(U.view) && dt_tp_ready()) {       // tap a band, or the filter chart
+    dt_build_model();
+    int i = dt_tp_hit(&M, x, y);
+    if (i >= 0) {
+      if (U.view == V_CHOKE) U.tp_cband = (uint8_t)i;
+      else if (U.view == V_LOSS) U.tp_lband = (uint8_t)i;
+      else if (U.view == V_BALUN) U.bl_band = (uint8_t)i;
+      else { U.tp_mk = (uint8_t)i; U.tp_mk_set = 1; }
+      U.dirty = true;
+    }
+  }
+#endif
   if (U.view == V_CHART) {                         // tap the chart: marker there
     dt_build_model();
     int i = dt_chart_hit(&M, x, y);

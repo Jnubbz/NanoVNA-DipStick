@@ -208,7 +208,7 @@ static void lcd_bulk(int x, int y, int w, int h) {
 //------------------------------------------------------------------------------
 // Simulated world: an antenna (sum of series-RLC resonances) and the cal parts
 //------------------------------------------------------------------------------
-enum { PART_ANTENNA, PART_OPEN, PART_SHORT, PART_LOAD, PART_NOTHING, PART_CABLE };
+enum { PART_ANTENNA, PART_OPEN, PART_SHORT, PART_LOAD, PART_NOTHING, PART_CABLE, PART_CLIP_OPEN, PART_CLIP_SHORT };
 // Cable on PORT 1: length, velocity factor, far end (+1 open, -1 short, 0.1 an antenna), loss k*sqrt(MHz) dB per 10 m
 static double cab_len = 10, cab_vf = 0.78, cab_end = 1, cab_k = 0.05, cab_z0 = 50; static int cab_disp;
 static int attached = PART_ANTENNA;
@@ -221,8 +221,21 @@ static double complex antenna_gamma(double f) {
   double complex z = 1.0 / y;
   return (z - 50) / (z + 50);
 }
+// Clip leads: 50 cm of RG-316, then two 30 cm clip wires (a 300 ohm pair), apart (with 1.5 pF across)
+// or clamped together. Open and short are no longer opposite at the clip tips: about 120 degrees
+// apart at 15 MHz, under 90 at 31 MHz, and the short reads a little smaller. DipStick V0.14's
+// check took that for a LOAD (it happened on a Rev.C with clip leads); V0.15's lets it through.
+static double complex clip_gamma(int shorted, double f) {
+  double b = 2 * M_PI * f / 299792458.0, zc = 300, len = 0.30, t = tan(b * len);
+  double complex zin = I * zc * t;                 // shorted: the pair is an inductive stub
+  if (!shorted) { double complex zl = 1.0 / (I * 2 * M_PI * f * 1.5e-12); zin = zc * (zl + I * zc * t) / (zc + I * zl * t); }
+  double loss = shorted ? 0.97 : 0.995;            // the short's current meets the wires' resistance; the open barely loses
+  return loss * (zin - 50) / (zin + 50) * cexp(-I * 2 * 2 * M_PI * f * 0.5 / (0.69 * 299792458.0));
+}
 static double complex part_gamma(int part, double f) {
   switch (part) {
+    case PART_CLIP_OPEN: return clip_gamma(0, f);
+    case PART_CLIP_SHORT: return clip_gamma(1, f);
     case PART_OPEN: case PART_NOTHING: return 1;
     case PART_SHORT: return -1;
     case PART_LOAD: return 0;
@@ -331,6 +344,156 @@ static int flash_writes;
 static void sim_flash_write(const void *buf) { memcpy(fake_flash, buf, DT_RESULTS_SIZE); flash_writes++; }
 #define DT_SAVED_AREA ((const dt_saved_t *)fake_flash)
 #define DT_SAVED_WRITE(buf) sim_flash_write(buf)
+#ifdef DT_2PORT
+//------------------------------------------------------------------------------
+// PORT 2: a simulated receiver path, leakage between the clip leads, and parts
+// between the ports. The engine follows NANOVNA_F_V2/dipstick.c's sums.
+//------------------------------------------------------------------------------
+#include "dt_twoport.h"
+enum { P2_APART, P2_THRU, P2_CHOKE, P2_COAX, P2_LPF, P2_NOTCH, P2_AMP, P2_DEAD, P2_FMSTOP, P2_BALUN, P2_SHORT1 };
+static int attached2 = P2_APART;
+static double p2_lead_pf = 0.4;                   // red leads near each other
+static double p2_coax_m = 30, p2_coax_vf = 0.66, p2_coax_k = 0.12;   // loss k*sqrt(MHz) dB per 10 m (RG-58 like)
+// Ferrite choke: parallel R, L and C (about a #31 toroid choke: fair on 160m, excellent mid-HF)
+static double choke_r = 9000, choke_l = 150e-6, choke_c = 1.2e-12;
+static double complex choke_z(double f) {
+  double w = 2 * M_PI * f;
+  return 1.0 / (1.0 / choke_r + 1.0 / (I * w * choke_l) + I * w * choke_c);
+}
+static double complex part_s21(int part, double f) {   // the part alone
+  double w = 2 * M_PI * f;
+  switch (part) {
+    case P2_THRU: return 1;
+    case P2_CHOKE: return 100.0 / (100.0 + choke_z(f));
+    case P2_COAX: {
+      double db = p2_coax_k * sqrt(f / 1e6) * p2_coax_m / 10;
+      return pow(10, -db / 20) * cexp(-I * w * p2_coax_m / (p2_coax_vf * 299792458.0));
+    }
+    case P2_LPF: { double x = f / 34e6; return 0.97 / csqrt(1 + pow(x, 10)) * cexp(-I * 2.5 * atan(x)); }   // 5-pole, 34 MHz
+    case P2_NOTCH: { double x = (f - 146e6) / 1.5e6; return 0.98 * (I * x) / (1 + I * x); }
+    case P2_AMP: return 10.0 / (1 + I * f / 400e6);                                   // +20 dB preamp
+    case P2_FMSTOP: { double x = 2.5 * (f / 98e6 - 98e6 / f); return 0.97 * (I * x) / (1 + I * x); }   // FM broadcast band-stop
+    default: return 0;                                                                // apart, or a dead receiver
+  }
+}
+// Balun Check's world. A balun or unun between the ports: from its high side, series copper and
+// leakage, then the winding's inductance, core loss and capacitance across it, then an ideal
+// transformer (impedance ratio n). high: PORT 1 is on its high side. pair: two of them back to back,
+// high sides joined (PORT 1 and PORT 2 both on low sides). The ports are not quite 50 ohm: PORT 1's
+// source has the calibration's source match sim_es, and PORT 2's input reads about 46.6 ohm.
+// rq: more series loss as the frequency climbs (rs + rq (f / 10 MHz)^3: long windings, poor joints, the leads);
+// cs: a capacitor in series at PORT 1, which is what a miswired unun looks like from its low side (0: none).
+static struct { double n; int high, pair; double lm, rc, ll, cw, rs, rq, cs; } bl = {4, 1, 0, 70e-6, 4000, 0.25e-6, 10e-12, 0.2, 0, 0};
+static double complex sim_es = 0.12 * cexp(I * 0.7), sim_e22 = -0.035;
+typedef struct { double complex a, b, c, d; } abcd_t;
+static abcd_t abcd_mul(abcd_t x, abcd_t y) {
+  return (abcd_t){x.a * y.a + x.b * y.c, x.a * y.b + x.b * y.d, x.c * y.a + x.d * y.c, x.c * y.b + x.d * y.d};
+}
+static abcd_t balun_high_first(double f) {          // from the high side to the low side
+  double w = 2 * M_PI * f, t = sqrt(bl.n);
+  abcd_t ser = {1, bl.rs + bl.rq * pow(f / 1e7, 3) + I * w * bl.ll, 0, 1};
+  abcd_t shu = {1, 0, 1.0 / (I * w * bl.lm) + 1.0 / bl.rc + I * w * bl.cw, 1};
+  abcd_t xf = {t, 0, 0, 1.0 / t};                   // V1 = t V2: impedance ratio t^2 = n
+  return abcd_mul(abcd_mul(ser, shu), xf);
+}
+static abcd_t balun_abcd(double f) {
+  abcd_t h = balun_high_first(f), r = {h.d, h.b, h.c, h.a};   // reciprocal: turned round
+  if (bl.pair) return abcd_mul(r, h);                // low to high, then high to low
+  abcd_t m = bl.high ? h : r;
+  if (bl.cs > 0) m = abcd_mul((abcd_t){1, 1.0 / (I * 2 * M_PI * f * bl.cs), 0, 1}, m);
+  return m;
+}
+static double complex sim_zl(void) { return 50.0 * (1 + sim_e22) / (1 - sim_e22); }
+static double complex sim_zs(void) { return 50.0 * (1 + sim_es) / (1 - sim_es); }
+// What the bench would see: S11 (against 50 ohm) with PORT 2 as the load, S21 against the THRU, and
+// the power the part itself turns to heat, as a share of what goes in
+static void balun_truth(double f, double complex *g, double complex *s21n, double *eta) {
+  abcd_t m = balun_abcd(f);
+  double complex zl = sim_zl(), zs = sim_zs(), zin = (m.a * zl + m.b) / (m.c * zl + m.d);
+  double complex i1 = 1.0 / (zs + zin), v1 = zin * i1, v2 = v1 / (m.a + m.b / zl), v2t = zl / (zs + zl);
+  *g = (zin - 50) / (zin + 50);
+  *s21n = v2 / v2t;
+  *eta = cabs(v2) * cabs(v2) * creal(1.0 / zl) / creal(v1 * conj(i1));
+}
+// The leads couple to each other across whatever sits between the reds (not with the reds joined)
+static double complex true_s21(int part, double f) {
+  if (part == P2_THRU) return 1;
+  if (part == P2_BALUN) { double complex g, t; double e; balun_truth(f, &g, &t, &e); return t; }
+  if (part == P2_SHORT1) return 0;
+  double complex c = 100.0 / (100.0 + 1.0 / (I * 2 * M_PI * f * p2_lead_pf * 1e-12));
+  if (part == P2_CHOKE) { double complex z = 1.0 / (1.0 / choke_z(f) + I * 2 * M_PI * f * p2_lead_pf * 1e-12); return 100.0 / (100.0 + z); }
+  return part_s21(part, f) + c;
+}
+static int sim_p2_path;                           // which path the "hardware" really uses (the right one hears PORT 2)
+static int sim_path_now;                          // the path the engine asked for
+static double complex raw_s21(double f) {         // through the receiver: unknown gain and delay, plus leakage inside
+  double complex h = 0.35 * cexp(-I * 2 * M_PI * f * 2.7e-9), leak = 2e-5 * sqrt(f / 1e6) * cexp(I * 0.7);
+  if (sim_path_now != sim_p2_path) return leak * 3;    // a wrong switch: PORT 2 is not heard
+  return h * true_s21(attached2, f) + leak;
+}
+// Receiver noise: about -90 dB under the THRU on a live reading, 3 dB less with the set-up's longer average
+static double sim_noise = 3e-5 * 0.35;
+static uint32_t sim_rng = 12345;
+static double sim_gauss(void) {
+  double a = 0;
+  for (int k = 0; k < 4; k++) { sim_rng = sim_rng * 1664525u + 1013904223u; a += (sim_rng >> 8) / 16777216.0 - 0.5; }
+  return a * 1.732;                               // unit variance
+}
+static freq_t sim_glitch_f; static int sim_glitch_n;   // the set-up's next sim_glitch_n readings at sim_glitch_f come out 30 % high
+static int sim_clip;                              // PORT 2 overloads above sim_clip_at (|raw S21|), if set
+static double sim_clip_at = 0.3;
+static int tps_path;
+int tp_p2_path(void) { return tps_path; }
+void tp_set_p2_path(int k) { tps_path = k >= 0 && k < TP_P2_PATHS ? k : 0; config_saves++; }
+// The engine's hooks (see vna_modules/dt_tpengine.c)
+static int tp_hw_s21(freq_t f, float d[2], int slow) {
+  sim_path_now = tps_path;
+  if (attached2 == P2_DEAD) { d[0] = d[1] = 0; return 0; }
+  double n = slow ? sim_noise / 1.414 : sim_noise;
+  double complex r = raw_s21(f) + n * (sim_gauss() + I * sim_gauss()) / 1.414;
+  if (slow && f == sim_glitch_f && sim_glitch_n > 0) { r *= 1.3; sim_glitch_n--; }
+  d[0] = (float)creal(r); d[1] = (float)cimag(r);
+  sim_now += slow ? 12 : 6;
+  return sim_clip && cabs(r) > sim_clip_at ? 2 : 1;
+}
+static int sim_bl_calls;
+static int tp_hw_both(freq_t f, float s11[2], float s21[2], float es[2]) {
+  int r = tp_hw_s21(f, s21, 0);
+  double complex g = attached2 == P2_BALUN ? 0 : attached2 == P2_APART ? 1 : attached2 == P2_SHORT1 ? -1 : 0;
+  if (attached2 == P2_BALUN) { double complex t; double e; balun_truth(f, &g, &t, &e); }
+  else if (attached2 == P2_THRU) g = sim_e22;
+  g += 1e-4 * (sim_gauss() + I * sim_gauss());
+  bool cal = (cal_status & CALSTAT_APPLY) != 0;
+  if (!cal) g = 0.93 * g * cexp(-I * 2 * M_PI * f * 1.2e-9) + 0.02;   // raw, as the S11 sweep's
+  s11[0] = (float)creal(g); s11[1] = (float)cimag(g);
+  es[0] = cal ? (float)creal(sim_es) : 0; es[1] = cal ? (float)cimag(sim_es) : 0;
+  sim_now += 3; sim_bl_calls++;
+  return r;
+}
+static int tp_hw_input(void) { return 0; }
+static void tp_hw_keep(void) { config_saves++; }
+static void tp_hw_probe(float *db, uint8_t *clip) {
+  double f = TP_PROBE_HZ;
+  db[0] = -14.2f; db[1] = -31.5f; clip[0] = clip[1] = 0;
+  for (int k = 0; k < TP_P2_PATHS; k++) {
+    sim_path_now = k; double a = cabs(raw_s21(f));
+    db[2 + k] = (float)(-14.2 + 20 * log10(a / 0.35)); clip[2 + k] = sim_clip && a > sim_clip_at;
+  }
+}
+#define TP_BUF_A measured[0]
+#define TP_BUF_B measured[1]
+#define TP_OUT   measured[1]
+#define TP_S11   measured[0]
+#include "dt_tpengine.c"
+static bool sim_tp_pass(void) {                   // one pass of the port's main loop, the two-port part:
+  if (tp_probing) tp_probe_run();                  // instead of the S11 sweep, as on the unit (Balun Check's
+  else if (tp_lo >= 0) tp_sweep();                 // S11 average lives where that sweep would write)
+  else return false;
+  return true;
+}
+#else
+static bool sim_tp_pass(void) { return false; }
+#endif
 #define main dt_unused_main
 // Real firmware sources
 #include "../../vna_modules/dt_analyzer.c"
@@ -341,10 +504,11 @@ static void sim_flash_write(const void *buf) { memcpy(fake_flash, buf, DT_RESULT
 // Test driver
 //------------------------------------------------------------------------------
 static int fails, shot_n;
-static const char *view_name[] = {"MENU", "CHECK", "MULTI", "GROUPS", "BANDS", "CAL_SETUP", "CAL_STEP", "CAL_DONE", "SETTINGS", "ABOUT", "SAVED", "TUNE", "KEYPAD", "CHART", "CABLE", "HELP", "CABLE_TBL", "COAXT", "ADV"};
+static const char *view_name[] = {"MENU", "CHECK", "MULTI", "GROUPS", "BANDS", "CAL_SETUP", "CAL_STEP", "CAL_DONE", "SETTINGS", "ABOUT", "SAVED", "TUNE", "KEYPAD", "CHART", "CABLE", "HELP", "CABLE_TBL", "COAXT", "ADV",
+                                  "CHOKE", "LOSS", "FILTER", "TPSETUP", "P2TEST", "BALUN"};
 
 static void loop_once(void) {           // one pass of the firmware's main loop
-  sim_sweep();
+  if (!sim_tp_pass()) sim_sweep();
   if (!dt_ui_draw(REDRAW_PLOT)) {}
   sim_now += 300;
 }
@@ -385,7 +549,11 @@ static int list_row_h(void) {    // as build_list() lays a settings-style list o
 
 // Every help page: all of its text on the page, no paragraph cut for length
 static void help_pages(void) {
+#ifdef DT_2PORT
+  static const int hv[] = {V_MENU, V_CHECK, V_MULTI, V_COAXT, V_TUNE, V_CABLE, V_CHART, V_SAVED, V_SETTINGS, V_ADV, V_CHOKE, V_BALUN, V_LOSS, V_FILTER, V_P2TEST};
+#else
   static const int hv[] = {V_MENU, V_CHECK, V_MULTI, V_COAXT, V_TUNE, V_CABLE, V_CHART, V_SAVED, V_SETTINGS, V_ADV};
+#endif
   for (unsigned i = 0; i < sizeof hv / sizeof hv[0]; i++) {
     U.help_from = hv[i]; U.view = V_HELP; dt_render();
     char n[48]; snprintf(n, sizeof n, "help_%d", hv[i]); shot(n);
@@ -453,7 +621,23 @@ static int dt_sim_v2(void) {
 // NANOVNA_F_V2/dt_fonts_x15.c in place of dt_fonts.c. Checks what differs from
 // the H4, and draws every screen at 480 x 720 (the pictures in its manual).
 //------------------------------------------------------------------------------
-static void snap(const char *name) { dt_build_model(); dt_render(); expect(name, !dt_gfx_overflow()); shot(name); }
+#ifdef DT_GLYPH_CHECK
+extern int dt_gfx_missing;
+extern const char *dt_gfx_missing_text;
+static void snap(const char *name) {
+  dt_gfx_missing = 0; dt_msg_clipped = 0;
+  dt_build_model(); dt_render(); expect(name, !dt_gfx_overflow());
+  if (dt_msg_clipped) printf("    message runs past its space: \"%s\"\n", M.tp_msg);
+  expect("  its message fits its space", !dt_msg_clipped);
+  if (dt_gfx_missing) printf("    missing glyphs in \"%s\"\n", dt_gfx_missing_text);
+  expect("  every character has a glyph in its font", !dt_gfx_missing);
+  shot(name);
+}
+#else
+static void snap(const char *name) {
+  dt_msg_clipped = 0; dt_build_model(); dt_render(); expect(name, !dt_gfx_overflow() && !dt_msg_clipped); shot(name);
+}
+#endif
 static void fv2_cal(int range) {
   dt_go(V_CAL_SETUP, range); dt_select();
   attached = PART_OPEN; push(); attached = PART_SHORT; push(); attached = PART_LOAD; push();
@@ -519,6 +703,426 @@ static void fv2_callsign(void) {
   dt_go(V_SETTINGS, 0); dt_build_model(); expect("only on the main menu", !M.owner);
   dt_owner[0] = 0;
 }
+#ifdef DT_2PORT
+//------------------------------------------------------------------------------
+// PORT 2 tests: set-up, Choke Check, Loss / Gain, Filter Check, Port 2 test
+//------------------------------------------------------------------------------
+static double model_choke_ohms(double f) {         // what the screen should read: the FLOOR takes the leads' coupling off
+  return cabs(choke_z(f));
+}
+static double shown_ohms(const char *v) {           // "4.2k" -> 4200, ">39k" -> 39000
+  if (*v == '>') v++;
+  double x = atof(v);
+  return strchr(v, 'k') ? x * 1000 : x;
+}
+// Balun Check: what the screen should read for the simulated balun at f (each one's loss in PAIR)
+static double model_balun_loss(double f) { double complex g, t; double e; balun_truth(f, &g, &t, &e); return -10 * log10(e) / (bl.pair ? 2 : 1); }
+static double model_balun_ratio(double f) {
+  double complex g, t; double e; balun_truth(f, &g, &t, &e);
+  double z = cabs(50 * (1 + g) / (1 - g));
+  return z >= 50 ? z / 50 : 50 / z;
+}
+// The loss as the spec first had it, without the source match: S21 in dB less the mismatch loss
+static double naive_balun_loss(double f) {
+  double complex g, t; double e; balun_truth(f, &g, &t, &e);
+  return -10 * log10(cabs(t) * cabs(t) / (1 - cabs(g) * cabs(g)));
+}
+static int cells_match_balun(double tol) {          // every band's cell against the model
+  int ok = 1;
+  for (int k = 0; k < DT_BALUN_N; k++) {
+    double want = model_balun_loss(dt_band_center(dt_balun_band[k])), got = atof(M.tp_v[k]);
+    if (want < 0) want = 0;
+    if (fabs(got - want) > tol) { ok = 0; printf("    %s: shown %s, model %.3f dB\n", M.tp_l[k], M.tp_v[k], want); }
+  }
+  return ok;
+}
+static void fv2_balun(void) {
+  printf("Balun Check\n");
+  bool used[SAVEAREA_MAX]; memcpy(used, slot_used, sizeof used);
+  memset(slot_used, 0, sizeof slot_used);           // no calibration at all yet
+  dt_go(V_ADV, A_BALUN); push(); expect_view(V_BALUN, -1); dt_build_model();
+  expect("no calibration on HF: asks for one, CALIBRATE offered, nothing swept", M.bl_nocal && !strcmp(M.keys[1], "CALIBRATE") && tp_lo < 0);
+  snap("bl_nocal");
+  keyl("CALIBRATE"); expect_view(V_CAL_SETUP, 0);
+  memcpy(slot_used, used, sizeof used);
+  expect("HF ALL is calibrated for the rest", dt_cal_slot_for(1800000, 29700000) >= 0);
+  dt_go(V_ADV, A_BALUN); dt_select(); expect_view(V_BALUN, -1);
+  expect("sweeps 1.5 to 31 MHz, reading S11 too", tp_lo == tp_index(DT_BALUN_F0) && tp_hi == tp_index(DT_BALUN_F1) && tp_s11_on
+         && tp_freq(tp_lo) >= 1500000 && tp_freq(tp_hi) <= 31000000);
+  expect("through the HF calibration", (cal_status & CALSTAT_APPLY) && cal_frequency0 <= 1800000 && cal_frequency1 >= 29700000);
+  dt_build_model(); expect("no reading until a pass is in", !M.tp_have && M.tp_head && strstr(M.tp_head, "160m"));
+
+  // A good 4:1 unun, hooked up as the screen says: coax side (50 ohm, its high side) on PORT 2, its
+  // 12.5 ohm side on PORT 1, which then sees about 12.5 ohm
+  attached2 = P2_BALUN; bl = (typeof(bl)){4, 0, 0, 70e-6, 4000, 0.25e-6, 10e-12, 0.2};
+  int calls = sim_bl_calls; loop_once(); dt_build_model();
+  expect("a pass reads S11 with every point", sim_bl_calls - calls == tp_hi - tp_lo + 1);
+  expect("4:1, for 12.5 ohm loads", M.tp_have && !strcmp(M.bl_ratio, "4:1") && strstr(M.bl_for, "12.5") && M.bl_ref == 4.0f);
+  expect("PAIR is off: its key is drawn plain, not lit", !strcmp(M.keys[4], "PAIR") && M.key_plain_last);
+  expect("every band's loss within 0.06 dB of the model", cells_match_balun(0.06));
+  { double worst = 0; int k = 0;
+    for (int i = 0; i < DT_BALUN_N; i++) { double f = dt_band_center(dt_balun_band[i]), d = fabs(naive_balun_loss(f) - model_balun_loss(f)); if (d > worst) { worst = d; k = i; } }
+    printf("    without the source match the loss would be off by up to %.2f dB (%s)\n", worst, dt_bands[dt_balun_band[k]].name);
+    expect("the source-match correction matters here: over 0.2 dB somewhere", worst > 0.2); }
+  printf("    160m: %s dB, model %.3f; ratio row %s %s, PORT 1 sees %s\n", M.tp_big, model_balun_loss(dt_band_center(0)), M.bl_ratio, M.bl_for, M.bl_z);
+  expect("160m picked first, rated, with % through and heat at 100 W", !strcmp(M.band, "160m") && M.tp_stars >= 4 && strstr(M.tp_sub, "% through") && strstr(M.tp_sub, "100 W"));
+  expect("the chart follows the ratio", M.chart_n == tp_hi - tp_lo + 1 && fabs(M.ca[M.chart_n / 2] - model_balun_ratio(tp_freq(tp_lo + M.chart_n / 2))) < 0.15);
+  snap("bl_4to1_160m");
+  for (int i = 0; i < 5; i++) jog(1);
+  dt_build_model(); expect("right key x5: 20m", !strcmp(M.band, "20m"));
+  snap("bl_4to1_20m");
+  tap(250, DT_BALUN_CELL_Y + 4 * DT_CHOKE_CELL_H + 10); dt_build_model(); expect("tap a cell: 10m", !strcmp(M.band, "10m"));
+  tap(40, 8); expect_view(V_HELP, -1); keyl("BACK"); expect_view(V_BALUN, -1);
+  expect("the help page keeps it sweeping", tp_lo >= 0 && tp_s11_on);
+
+  // The same unun turned round: its coax side on PORT 1. It works at four times its impedances then,
+  // so it reads as a 4:1 for 200 ohm and its core loss shows bigger than in use
+  { double before = model_balun_loss(dt_band_center(0));
+    bl.high = 1; loop_once(); dt_build_model();
+    expect("turned round: 4:1 for 200 ohm loads", !strcmp(M.bl_ratio, "4:1") && strstr(M.bl_for, "200"));
+    expect("turned round: losses still within 0.06 dB of what it does then", cells_match_balun(0.06));
+    printf("    160m: %.3f dB the right way round, %.3f dB turned round\n", before, model_balun_loss(dt_band_center(0)));
+    expect("...which is more than the right way round", model_balun_loss(dt_band_center(0)) > before + 0.05); }
+  snap("bl_4to1_turned");
+  // A lossy one: too little core for 160m, and a lossy mix
+  bl = (typeof(bl)){4, 0, 0, 3e-6, 150, 0.25e-6, 10e-12, 0.4};
+  U.bl_band = 0; loop_once(); dt_build_model();
+  printf("    lossy 160m: %s dB (model %.2f), %s, %s\n", M.tp_big, model_balun_loss(dt_band_center(0)), M.tp_tag, M.tp_msg);
+  expect("a lossy one: within 0.1 dB, rated low, the ratio not rounded to a standard one", cells_match_balun(0.1) && M.tp_stars <= 2 && strstr(M.bl_for, "lossy"));
+  expect("too little core: inductive on 160m, says more turns (not a warning)", M.tp_msg && strstr(M.tp_msg, "Inductive") && strstr(M.tp_msg, "turns") && !M.tp_msg_warn);
+  snap("bl_lossy");
+  // A Rev.C unit's screen on 2P.2: a good 4:1 whose top bands lose a lot (6 of 10 bands over 1 dB) read
+  // "3.1:1 lossy, so not exact" under EXCELLENT. The ratio now comes from the bands where it works.
+  bl = (typeof(bl)){4, 0, 0, 70e-6, 4000, 0.25e-6, 10e-12, 0.2, 15, 0};
+  U.bl_band = 0; loop_once(); dt_build_model();
+  { int over = 0; for (int k = 0; k < DT_BALUN_N; k++) over += atof(M.tp_v[k]) > 1.0;
+    printf("    lossy top bands: %d of 10 over 1 dB (160m %s, 40m %s, 30m %s, 10m %s); ratio row %s %s\n", over, M.tp_v[0], M.tp_v[3], M.tp_v[4], M.tp_v[9], M.bl_ratio, M.bl_for);
+    expect("6 of the 10 bands lose over 1 dB, as on that unit's screen", over == 6);
+    expect("...it still reads 4:1, for 12.5 ohm loads (from the bands under 1 dB), reference line at 4", !strcmp(M.bl_ratio, "4:1") && strstr(M.bl_for, "12.5") && M.bl_ref == 4.0f);
+    expect("...and 160m is EXCELLENT", M.tp_stars == 5 && !strcmp(M.tp_tag, "EXCELLENT")); }
+  snap("bl_4to1_lossy_top");
+  // Miswired, as one was on a Rev.C unit (about 12 - j29 ohm on 160m): from its low side, a capacitor in series
+  bl = (typeof(bl)){4, 0, 0, 70e-6, 4000, 0.25e-6, 10e-12, 0.2, 0, 2.9e-9};
+  U.bl_band = 0; loop_once(); dt_build_model();
+  printf("    miswired, 160m: PORT 1 sees %s; %s\n", M.bl_z, M.tp_msg ? M.tp_msg : "-");
+  expect("capacitive on 160m from the low side: a warning to check the wiring", M.tp_msg && strstr(M.tp_msg, "Capacitive") && strstr(M.tp_msg, "wiring") && M.tp_msg_warn);
+  snap("bl_miswired");
+  // The other two leanings: long leads on a 4:1 (inductive on 10m, a high band), and a 9:1 with a lot of
+  // winding capacitance read from its high side on 40m
+  bl = (typeof(bl)){4, 0, 0, 70e-6, 4000, 1.2e-6, 10e-12, 0.2, 0, 0};
+  U.bl_band = 9; loop_once(); dt_build_model();
+  printf("    long leads, 10m: PORT 1 sees %s; %s\n", M.bl_z, M.tp_msg ? M.tp_msg : "-");
+  expect("reactive on a high band: the leads and windings, not a warning", M.tp_msg && strstr(M.tp_msg, "leads") && !M.tp_msg_warn);
+  snap("bl_reactive_10m");
+  bl = (typeof(bl)){9, 1, 0, 120e-6, 9000, 0.3e-6, 60e-12, 0.3, 0, 0};
+  U.bl_band = 3; loop_once(); dt_build_model();
+  printf("    9:1 with 60 pF, 40m: PORT 1 sees %s; %s\n", M.bl_z, M.tp_msg ? M.tp_msg : "-");
+  expect("capacitive from the high side: the windings' capacitance (or wiring), not a warning", M.tp_msg && strstr(M.tp_msg, "windings' own") && !M.tp_msg_warn);
+  snap("bl_capacitive_high");
+  // 1:1 and 9:1
+  bl = (typeof(bl)){1, 1, 0, 40e-6, 8000, 0.1e-6, 5e-12, 0.1};
+  loop_once(); dt_build_model();
+  expect("a 1:1: for 50 ohm loads, under 0.3 dB", !strcmp(M.bl_ratio, "1:1") && strstr(M.bl_for, "50 ") && cells_match_balun(0.06) && M.tp_stars == 5);
+  snap("bl_1to1");
+  bl = (typeof(bl)){9, 1, 0, 120e-6, 9000, 0.3e-6, 6e-12, 0.3};   // a random-wire unun: PORT 1 on its wire (450 ohm) side
+  U.bl_band = 3; loop_once(); dt_build_model();
+  printf("    9:1, 40m: %s dB (model %.3f), %s %s\n", M.tp_big, model_balun_loss(dt_band_center(3)), M.bl_ratio, M.bl_for);
+  expect("a 9:1: for 450 ohm loads, losses within 0.12 dB", !strcmp(M.bl_ratio, "9:1") && strstr(M.bl_for, "450") && cells_match_balun(0.12));
+  snap("bl_9to1");
+  // An end-fed's 49:1: too far from 50 ohm to read its loss
+  bl = (typeof(bl)){49, 1, 0, 2.5e-3, 1e5, 2e-6, 8e-12, 0.5};
+  loop_once(); dt_build_model();
+  printf("    49:1: ratio %s, tag %s, msg %s\n", M.bl_ratio, M.tp_tag, M.tp_msg);
+  expect("49:1: no loss shown, HIGH, the resistor test suggested (2450 ohm)", !strcmp(M.tp_tag, "HIGH RATIO") && M.tp_v[3][0] == '-'
+         && !strcmp(M.bl_ratio, "HIGH") && strstr(M.tp_msg, "2450"));
+  snap("bl_49to1");
+  // Two 4:1s back to back, high sides joined: PAIR shows each one's loss
+  bl = (typeof(bl)){4, 0, 1, 70e-6, 4000, 0.25e-6, 10e-12, 0.2};
+  U.bl_band = 3; loop_once(); keyl("PAIR"); dt_build_model();
+  printf("    pair, 40m: %s dB each (model %.3f), %s %s\n", M.tp_big, model_balun_loss(dt_band_center(3)), M.bl_ratio, M.bl_for);
+  expect("PAIR ON is lit; off, it was drawn plain", !M.key_plain_last);
+  expect("PAIR on: each one's loss within 0.04 dB, the pair reads 1:1", U.bl_pair && !strcmp(M.keys[4], "PAIR ON") && cells_match_balun(0.04)
+         && !strcmp(M.bl_ratio, "1:1") && M.tp_head && strstr(M.tp_head, "EACH"));
+  snap("bl_pair");
+  keyl("PAIR ON"); dt_build_model(); expect("PAIR off again, drawn plain (not lit as if on)", !U.bl_pair && M.key_plain_last);
+  // Averaging: readings settle pass after pass; a part changed starts over at once
+  printf("Averaging\n");
+  { double keep = sim_noise; sim_noise = 3e-3;     // a noisy receiver (about 0.1 dB of jitter in one reading on 160m),
+    attached2 = P2_THRU; tp_zero(0); attached2 = P2_APART; tp_zero(1);   // set up with it: the FLOOR measures the noise
+    dt_go(V_ADV, A_BALUN); dt_select(); expect_view(V_BALUN, -1);
+    attached2 = P2_BALUN; bl = (typeof(bl)){4, 0, 0, 70e-6, 4000, 0.25e-6, 10e-12, 0.2, 0, 0};
+    double sf = 0, sf2 = 0, sa = 0, sa2 = 0;
+    const int N = 64;
+    dt_balun_t b;
+    for (int k = 0; k < N; k++) { tp_avg_reset(); sim_tp_pass(); dt_balun_at(dt_band_center(0), &b); sf += b.eta; sf2 += b.eta * b.eta; }
+    tp_avg_reset(); for (int k = 0; k < 16; k++) sim_tp_pass();
+    for (int k = 0; k < N; k++) {                  // settled, 16 passes apart (twice an average's span)
+      for (int j = 0; j < 16; j++) sim_tp_pass();
+      dt_balun_at(dt_band_center(0), &b); sa += b.eta; sa2 += b.eta * b.eta;
+    }
+    double mf = sf / N, ma = sa / N, jf = sqrt(sf2 / N - mf * mf), ja = sqrt(sa2 / N - ma * ma);
+    printf("    160m, share of power through: one reading %.4f +- %.4f, averaged %.4f +- %.4f\n", mf, jf, ma, ja);
+    expect("averaged readings are over 3 times steadier (an 8-reading average: about 3.9)", ja * 3 < jf);
+    expect("...and the same on average (within 0.005)", fabs(ma - mf) < 0.005);
+    int resets = 0; for (int k = 0; k < 40; k++) { sim_tp_pass(); for (int i = tp_lo; i <= tp_hi; i++) resets += tp_navg[i] == 1; }
+    printf("    noise alone restarted %d of %d point averages\n", resets, 40 * (tp_hi - tp_lo + 1));
+    expect("...noise alone hardly ever restarts an average (under 1 in 500)", resets * 500 < 40 * (tp_hi - tp_lo + 1));
+    sim_noise = keep;
+    attached2 = P2_THRU; tp_zero(0); attached2 = P2_APART; tp_zero(1);   // set up again, quiet
+    dt_go(V_ADV, A_BALUN); dt_select(); attached2 = P2_BALUN;
+    for (int k = 0; k < 10; k++) loop_once();
+    int n8 = 0; for (int i = tp_lo; i <= tp_hi; i++) n8 += tp_navg[i] == TP_AVG;
+    expect("settled: every point averages 8 readings", n8 == tp_hi - tp_lo + 1);
+    bl = (typeof(bl)){4, 0, 0, 3e-6, 150, 0.25e-6, 10e-12, 0.4, 0, 0};   // swap in the lossy one
+    loop_once(); dt_build_model();
+    expect("a part swapped: the very next pass reads the new one (within 0.1 dB)", cells_match_balun(0.1));
+    bl = (typeof(bl)){4, 0, 0, 70e-6, 4000, 0.25e-6, 10e-12, 0.2, 0, 0};
+    for (int k = 0; k < 10; k++) loop_once();
+    for (int pass = 0; pass < 2; pass++) {         // a poor joint, in place: about 0.15 dB more, then 0.05 dB more
+      double rs = pass ? 0.8 : 2.0;
+      bl.rs = 0.2; for (int k = 0; k < 12; k++) loop_once();
+      bl.rs = rs; loop_once(); dt_balun_at(dt_band_center(0), &b);
+      double one = b.loss;
+      for (int k = 0; k < 30; k++) loop_once();
+      dt_balun_at(dt_band_center(0), &b);
+      double later = b.loss;
+      tp_avg_reset(); loop_once(); dt_balun_at(dt_band_center(0), &b);   // a fresh reading of it, to compare
+      printf("    rs %.1f ohm on 160m: %.3f dB after one pass, %.3f after 30; one fresh reading %.3f\n", rs, one, later, b.loss);
+      if (!pass) expect("a 0.15 dB change is followed: within 0.01 dB after 30 passes", fabs(later - b.loss) < 0.01);
+      else expect("a 0.05 dB change is followed: within 0.01 dB after 30 passes", fabs(later - b.loss) < 0.01);
+    }
+    bl.rs = 0.2; for (int k = 0; k < 12; k++) loop_once(); }
+  // Nothing clipped in, or PORT 1's clips shorted
+  attached2 = P2_APART; loop_once(); dt_build_model();
+  expect("nothing between the ports: NOTHING?, with advice, no impedance shown", !strcmp(M.tp_tag, "NOTHING?") && M.tp_msg_warn && strstr(M.tp_msg, "Nothing gets through")
+         && !M.bl_z[0] && M.bl_ref == 0);
+  snap("bl_nothing");
+  attached2 = P2_SHORT1; loop_once(); dt_build_model();
+  expect("shorted: SHORTED?", !strcmp(M.tp_tag, "SHORTED?") && strstr(M.tp_msg, "short"));
+  // Out of Balun Check: back to plain S21 for the others
+  attached2 = P2_BALUN; bl = (typeof(bl)){4, 0, 0, 70e-6, 4000, 0.25e-6, 10e-12, 0.2};
+  keyl("SET UP"); expect_view(V_TPSETUP, -1); expect("the set-up stops the S11 readings", !tp_s11_on || tp_lo < 0);
+  keyl("BACK"); expect_view(V_BALUN, -1); expect("and BACK starts them again", tp_s11_on && tp_lo >= 0);
+  keyl("MENU"); expect_view(V_ADV, A_BALUN);
+  loop_once(); expect("leaving: back to S11 sweeps", tp_lo < 0 && !tp_s11_on);
+  dt_go(V_ADV, A_CHOKE); push(); expect("Choke Check after it reads S21 only", U.view == V_CHOKE && tp_lo >= 0 && !tp_s11_on);
+  keyl("MENU");
+}
+
+static void fv2_twoport(void) {
+  printf("PORT 2 tests\n");
+  dt_go(V_MENU, 0); dt_build_model();
+  expect("main menu: upstream's nine, Advanced says it has the PORT 2 tests", M.n_items == M_COUNT && strstr(M.items[M_ADV].value, "port 2"));
+  dt_go(V_MENU, M_ADV); push(); expect_view(V_ADV, 0); dt_build_model();
+  expect("Advanced: seven entries, the four PORT 2 tests asking for the set-up",
+         M.n_items == 7 && !strcmp(M.items[A_CHOKE].label, "Choke Check") && !strcmp(M.items[A_BALUN].label, "Balun Check")
+         && !strcmp(M.items[A_CHOKE].value, "SET UP") && M.items[A_LOSS].value_warn && M.items[A_FILTER].value_warn);
+  snap("tp_adv_not_set_up");
+  dt_go(V_ADV, A_CHOKE); push(); expect_view(V_CHOKE, -1); dt_build_model();
+  expect("Choke Check first asks for the set-up", !M.tp_ready && M.tp_msg && !strcmp(M.keys[1], "SET UP"));
+  expect("nothing is swept for it yet", tp_lo < 0);
+  snap("tp_choke_first");
+  tap(40, 8); expect_view(V_HELP, -1); keyl("BACK"); expect_view(V_CHOKE, -1);
+
+  printf("Set-up\n");
+  keyl("SET UP"); expect_view(V_TPSETUP, -1); expect("step 1: THRU", U.tp_step == 0);
+  snap("tp_setup_thru");
+  attached2 = P2_DEAD; keyl("MEASURE"); dt_build_model();
+  expect("no data: says so and stays on THRU", U.tp_step == 0 && U.tp_err == TP_ERR_NODATA && M.tp_msg_warn);
+  snap("tp_setup_nodata");
+  attached2 = P2_THRU; keyl("MEASURE"); expect("THRU measured: now FLOOR", U.tp_step == 1 && (tp_flags() & TP_HAVE_THRU));
+  snap("tp_setup_floor");
+  long_push(); expect("BACK from FLOOR goes to THRU", U.view == V_TPSETUP && U.tp_step == 0);
+  push(); expect("the middle key measures", U.tp_step == 1);
+  attached2 = P2_APART; keyl("MEASURE"); dt_build_model();
+  expect("FLOOR measured, well under the THRU", U.tp_step == 2 && (tp_flags() & TP_HAVE_FLOOR) && tp_sep_db() > 40 && !M.tp_msg_warn);
+  snap("tp_setup_done");
+  keyl("DONE"); expect_view(V_CHOKE, -1);
+  expect("DONE goes back to Choke Check, which now sweeps 1 to 60 MHz", tp_lo == tp_index(1000000) && tp_hi == tp_index(60000000));
+
+  printf("Choke Check\n");
+  attached2 = P2_CHOKE; loop_once(); dt_build_model();
+  expect("readings show once a pass is in", M.tp_ready && M.tp_have && M.tp_n == 10);
+  { int ok = 1;
+    for (int k = 0; k < 10; k++) {
+      double want = model_choke_ohms(dt_band_center(dt_choke_band[k])), got = shown_ohms(M.tp_v[k]);
+      if (fabs(got - want) > 0.06 * want + 2) { ok = 0; printf("    %s: shown %s, model %.0f\n", M.tp_l[k], M.tp_v[k], want); }
+    }
+    expect("every band's |Z| within 6% of the model choke", ok); }
+  expect("160m picked first: FAIR (between 1k and 2k)", !strcmp(M.band, "160m") && M.tp_stars == 3 && !strcmp(M.tp_tag, "FAIR"));
+  snap("tp_choke_160m");
+  for (int i = 0; i < 4; i++) jog(1);
+  dt_build_model(); expect("right key: 20m, EXCELLENT", !strcmp(M.band, "20m") && M.tp_stars == 5);
+  snap("tp_choke_20m");
+  tap(250, DT_CHOKE_CELL_Y + 4 * DT_CHOKE_CELL_H + 10); dt_build_model(); expect("tap a cell: 6m", !strcmp(M.band, "6m"));
+  attached2 = P2_APART; loop_once(); dt_build_model();
+  expect("nothing clipped in: says so, readings at the setup's limit", M.tp_msg_warn && M.tp_v[0][0] == '>');
+  snap("tp_choke_nothing");
+  attached2 = P2_THRU; loop_once(); dt_build_model(); expect("reds joined: says so", M.tp_msg_warn && strstr(M.tp_msg, "joined"));
+  attached2 = P2_CHOKE; choke_r = 400; loop_once(); dt_go(V_CHOKE, 0); U.tp_cband = 0; dt_build_model();
+  expect("a poor choke rates POOR or WEAK", M.tp_stars <= 2);
+  snap("tp_choke_poor");
+  keyl("HOLD"); dt_build_model(); expect("HOLD keeps it: CLEAR offered, the hero says what it was", U.tp_hold == V_CHOKE && !strcmp(M.keys[4], "CLEAR") && M.tp_hold);
+  choke_r = 9000; loop_once(); dt_build_model();
+  expect("a better choke against the held one: was 391", strstr(M.tp_sub, "was 39") != NULL && M.tp_stars == 3);
+  snap("tp_choke_hold");
+  keyl("CLEAR"); dt_build_model(); expect("CLEAR drops it", !U.tp_hold && !M.tp_hold && !strcmp(M.keys[4], "HOLD"));
+  loop_once(); dt_build_model();
+  expect("the peak is named", M.tp_msg && strstr(M.tp_msg, "Best:"));
+
+  printf("Loss / Gain\n");
+  keyl("MENU"); expect_view(V_ADV, A_CHOKE);
+  dt_go(V_ADV, A_LOSS); dt_select(); expect_view(V_LOSS, -1);
+  expect("sweeps 1.6 MHz to 960 MHz", tp_lo == tp_index(1600000) && tp_hi == tp_index(960000000));
+  dt_build_model(); expect("no reading until a pass is in", !M.tp_have);
+  attached2 = P2_COAX; loop_once(); dt_build_model();
+  { double want_2m = p2_coax_k * sqrt(146) * p2_coax_m / 10;
+    int k2 = 7;                                     // 2m in the list
+    double got = atof(M.tp_v[k2]);
+    expect("2m row is 2m", !strcmp(M.tp_l[k2], "2m"));
+    printf("    2m: shown %s, model %.2f dB\n", M.tp_v[k2], want_2m);
+    expect("coax loss at 2m within 0.05 dB", fabs(got - want_2m) < 0.05); }
+  { float d = dt_tp_delay(), want = p2_coax_m / (p2_coax_vf * 299792458.0);
+    printf("    delay %.2f ns, model %.2f ns\n", d * 1e9, want * 1e9);
+    expect("delay within 1%", fabsf(d - want) < 0.01f * want); }
+  { DT_CFG_THEME = (uint8_t)(DT_CFG_THEME & 0x0F); DT_CFG_FLAGS &= ~(DT_FLAG_VF_CUSTOM | DT_FLAG_METRES);   // RG-58 (VF 0.66), feet
+    dt_build_model();
+    expect("length as RG-58: 98.4 ft", M.tp_xn == 2 && strstr(M.tp_xv[1], "98.") && strstr(M.tp_xv[1], "RG-58")); }
+  snap("tp_loss_coax");
+  for (int i = 0; i < 7; i++) jog(1);
+  dt_build_model(); expect("right key x7: 2m in the hero", !strcmp(M.band, "2m") && M.tp_big && atof(M.tp_big) > 1.5);
+  snap("tp_loss_2m");
+  expect("Loss / Gain: PAIR off is drawn plain", M.key_plain_last);
+  keyl("PAIR"); dt_build_model(); expect("PAIR halves it, and is lit", U.tp_pair && strstr(M.keys[4], "ON") && !M.key_plain_last);
+  snap("tp_loss_pair");
+  keyl("PAIR ON");
+  attached2 = P2_AMP; loop_once(); dt_build_model();
+  expect("a preamp reads as GAIN", !strcmp(M.tp_tag, "GAIN") && M.tp_v[0][0] == '+');
+  snap("tp_loss_gain");
+  sim_clip = 1; sim_clip_at = 0.5; attached2 = P2_AMP; loop_once(); dt_build_model();
+  expect("too strong for PORT 2: says so", tp_clips() > 0 && M.tp_msg_warn && strstr(M.tp_msg, "Too strong"));
+  snap("tp_loss_overload");
+  sim_clip = 0; loop_once();
+  attached2 = P2_APART; loop_once(); dt_build_model();
+  expect("nothing between: losses shown as past the floor (>)", M.tp_v[0][0] == '>');
+
+  printf("Filter Check\n");
+  keyl("MENU"); expect_view(V_ADV, A_LOSS); jog(1); push(); expect_view(V_FILTER, -1);
+  expect("sweeps the whole grid", tp_lo == 0 && tp_hi == TP_N - 1);
+  attached2 = P2_LPF; loop_once(); dt_build_model();
+  { dt_filter_t r; dt_filter_analyze(&r);
+    printf("    type %d, cutoff %.2f MHz\n", r.type, r.hi / 1e6);
+    expect("low-pass, cutoff 34 MHz within 3%", r.type == DT_FT_LOW && fabs(r.hi / 1e6 - 34.0) < 1.0); }
+  expect("summary says LOW-PASS: CUTOFF", strstr(M.tp_sub, "LOW-PASS") && strstr(M.tp_sub, "CUTOFF"));
+  expect("marker starts at the cutoff", fabs(M.mk_f / 1e6 - 34) < 2.5);
+  snap("tp_filter_lpf");
+  keyl("TOP"); dt_build_model(); expect("TOP: the top 12 dB", U.tp_scale == 1 && M.tp_top - M.tp_bot == 12);
+  snap("tp_filter_lpf_scale");
+  keyl("FULL");
+  keyl("HOLD"); expect("HOLD the filter's curve", U.tp_hold == V_FILTER);
+  attached2 = P2_FMSTOP; loop_once(); dt_build_model();
+  expect("another filter over the held one", M.tp_hold && M.tp_was);
+  snap("tp_filter_hold");
+  keyl("CLEAR"); attached2 = P2_LPF; loop_once(); expect("CLEAR", !U.tp_hold);
+  { int mk = U.tp_mk; jog(1); expect("right key moves the marker", U.tp_mk == mk + 1 && U.tp_mk_set); }
+  tap(DT_FILT_X + 20, DT_FILT_Y + 50); expect("tap the chart: marker there", U.tp_mk < 10);
+  attached2 = P2_FMSTOP; U.tp_mk_set = 0; loop_once(); dt_build_model();
+  { dt_filter_t r; dt_filter_analyze(&r);
+    printf("    notch %.1f MHz %.1f dB\n", r.notch_f / 1e6, r.notch);
+    expect("FM band-stop: found near 98 MHz", r.type == DT_FT_NOTCH && fabs(r.notch_f / 1e6 - 98) < 5 && r.notch < -20); }
+  snap("tp_filter_fmstop");
+  printf("Filter Check zoom\n");
+  attached2 = P2_NOTCH; U.tp_mk_set = 0; loop_once();
+  { dt_filter_t r; dt_filter_analyze(&r);
+    expect("a narrow 146 MHz notch slips between the grid's points", r.type != DT_FT_NOTCH); }
+  U.tp_mk = (uint8_t)((tp_index(146000000) + 1) / 2); U.tp_mk_set = 1;
+  push(); expect("middle key: ZOOM 30% around the marker", U.tp_zoom == 1 && tz_f1 > tz_f0 && fabs((tz_f0 + tz_f1) / 2e6 - 146) < 8);
+  loop_once(); dt_build_model();
+  { int lo = 0; for (int k = 1; k < M.chart_n; k++) if (M.ca[k] < M.ca[lo]) lo = k;   // the user moves the marker into the dip
+    while (U.tp_mk != lo) jog(lo > U.tp_mk ? 1 : -1); }
+  snap("tp_filter_zoom30");
+  push(); expect("again: ZOOM 6%, around the marker", U.tp_zoom == 2 && (tz_f1 - tz_f0) < 20000000 && fabs((tz_f0 + tz_f1) / 2e6 - 146) < 1.5);
+  loop_once(); dt_build_model();
+  { dt_filter_t r; dt_filter_analyze(&r);
+    printf("    zoomed: %.3f to %.3f MHz, notch %.3f MHz %.1f dB\n", tz_f0 / 1e6, tz_f1 / 1e6, r.notch_f / 1e6, r.notch);
+    expect("zoomed in, the notch shows: 146 MHz within 100 kHz, deeper than 25 dB", r.type == DT_FT_NOTCH && fabs(r.notch_f / 1e6 - 146) < 0.1 && r.notch < -25); }
+  { int ok = 1;                                     // away from the notch it reads flat: the set-up mixes right between grid points
+    for (int i = 0; i < TP_N; i++) { double v = dt_db(measured[1][i]), want = 20 * log10(cabs(part_s21(P2_NOTCH, dt_ff(i))));
+      if (want > -20 && fabs(v - want) > 0.05) { ok = 0; printf("    %.3f MHz: %.3f dB, part %.3f dB\n", dt_ff(i) / 1e6, v, want); break; } }
+    expect("zoomed readings match the part within 0.05 dB", ok); }
+  snap("tp_filter_zoom_notch");
+  push(); expect("third press: back to the whole grid", U.tp_zoom == 0 && tz_f1 == 0 && fabs(dt_ff(2 * U.tp_mk) / 1e6 - 146) < 6);
+  attached2 = P2_LPF; loop_once();
+  attached2 = P2_APART; loop_once(); dt_build_model();
+  expect("nothing connected: BLOCKS EVERYTHING, with advice", strstr(M.tp_sub, "BLOCKS") && M.tp_msg_warn);
+  keyl("MENU"); expect_view(V_ADV, A_FILTER);
+  loop_once(); expect("leaving: back to S11 sweeps", tp_lo < 0);
+
+  fv2_balun();
+
+  printf("Calibrate list and Port 2 test\n");
+  dt_go(V_CAL_SETUP, 0); dt_build_model();
+  expect("Calibrate lists the PORT 2 set-up last", !strcmp(M.items[M.n_items - 1].label, "PORT 2 set-up") && M.items[M.n_items - 1].value_good);
+  U.sel = M.n_items - 1; dt_build_model(); snap("tp_cal_list");
+  push(); expect_view(V_TPSETUP, -1);
+  long_push(); expect_view(V_CAL_SETUP, M.n_items - 1);
+  push(); attached2 = P2_THRU; push(); push(); dt_build_model();
+  expect("joined both times: a warning, not Ready", U.tp_step == 2 && M.tp_msg_warn);
+  snap("tp_setup_nosep");
+  keyl("AGAIN"); attached2 = P2_THRU; push(); keyl("SKIP"); dt_build_model();
+  expect("SKIP the FLOOR: done, floor skipped", U.tp_step == 2 && U.tp_skipped && !(tp_flags() & TP_HAVE_FLOOR));
+  snap("tp_setup_skipped");
+  keyl("DONE"); expect_view(V_CAL_SETUP, -1);
+  push(); sim_clip = 1; sim_clip_at = 0.3; attached2 = P2_THRU; push(); dt_build_model();
+  expect("a THRU too strong for PORT 2: warned at the FLOOR step", U.tp_step == 1 && U.tp_clip && M.tp_msg_warn && strstr(M.tp_msg, "attenuator"));
+  snap("tp_setup_clip");
+  sim_clip = 0; keyl("BACK"); keyl("BACK"); push(); attached2 = P2_THRU; push(); attached2 = P2_APART; push();
+  expect("set up again without overload: ready", U.tp_step == 2 && !U.tp_clip && (tp_flags() & TP_HAVE_FLOOR));
+  keyl("DONE");
+  dt_go(V_SETTINGS, S_P2TEST); dt_build_model(); expect("Settings lists Port 2 test, path A", !strcmp(M.items[S_P2TEST].label, "Port 2 test") && !strcmp(M.items[S_P2TEST].value, "path A"));
+  push(); expect_view(V_P2TEST, 2); expect("probing", tp_probing);
+  attached2 = P2_THRU; loop_once(); dt_build_model();
+  expect("levels shown, path A in use, in the plain colour (the coloured one read badly on a Rev.C)", strstr(M.items[2].value, "IN USE") && !M.items[2].value_good);
+  expect("the note no longer promises a level near Reference", M.note && !strstr(M.note, "near Reference"));
+  snap("tp_p2test");
+  sim_p2_path = 1; loop_once(); jog(1); keyl("USE"); dt_build_model();
+  expect("USE path B", tp_p2_path() == 1 && strstr(M.items[3].value, "IN USE"));
+  snap("tp_p2test_b");
+  long_push(); expect_view(V_SETTINGS, S_P2TEST); loop_once(); expect("leaving stops the probe", !tp_probing);
+  tp_set_p2_path(0); sim_p2_path = 0;
+  dt_go(V_ADV, A_CHOKE); snap("tp_adv_menu");
+
+  printf("Calibrating HF ALL at the clip tips\n");     // Balun Check wants it there; a short on clip leads must pass
+  { properties_t keep = slots[0]; bool used = slot_used[0];
+    dt_go(V_CAL_SETUP, 0); push(); expect_view(V_CAL_STEP, -1);
+    attached = PART_CLIP_OPEN; push(); expect("OPEN on clip leads accepted", U.cal_step == 1 && !U.cal_warn);
+    attached = PART_CLIP_SHORT; push(); expect("SHORT on clip leads accepted (the wires' own inductance turns it)", U.cal_step == 2 && !U.cal_warn);
+    attached = PART_LOAD; push(); expect_view(V_CAL_DONE, -1);
+    attached = PART_ANTENNA;
+    slots[0] = keep; slot_used[0] = used; }
+  dt_select_band(5); dt_band = 5; dt_go(V_CHECK, 0); loop_once(); dt_build_model();
+  expect("Antenna Check measures again afterwards", U.have && fabs((double)M.f_dip - 14.05e6) < 5e3);
+
+  printf("Set-up: a glitch during the THRU\n");
+  { int i = tp_index(3750000);
+    static float clean[TP_N];                     // the THRU read back after a clean set-up (the leads' coupling shows at UHF)
+    attached2 = P2_THRU; tp_zero(0); attached2 = P2_APART; tp_zero(1);
+    dt_go(V_ADV, A_LOSS); dt_select(); expect_view(V_LOSS, -1);
+    attached2 = P2_THRU; loop_once();
+    for (int j = 0; j < TP_N; j++) clean[j] = dt_db(measured[1][j]);
+    keyl("MENU");
+    sim_glitch_f = tp_freq(i); sim_glitch_n = 1;   // now one of the three readings at 80m comes out 30 % high
+    attached2 = P2_THRU; int r0 = tp_zero(0); attached2 = P2_APART; int r1 = tp_zero(1);
+    expect("set up (THRU, FLOOR), and the glitch was hit", r0 == TP_OK && r1 == TP_OK && sim_glitch_n == 0);
+    dt_go(V_ADV, A_LOSS); dt_select(); attached2 = P2_THRU; loop_once();
+    double worst = 0; int wj = tp_lo;
+    for (int j = tp_lo; j <= tp_hi; j++) { double v = fabs(dt_db(measured[1][j]) - clean[j]); if (v > worst) { worst = v; wj = j; } }
+    printf("    THRU against a clean set-up: %.4f dB at %.3f MHz, worst %.4f dB (%.1f MHz); one reading alone would be off %.2f dB\n",
+           dt_db(measured[1][i]) - clean[i], tp_freq(i) / 1e6, worst, tp_freq(wj) / 1e6, 20 * log10(1.3));
+    expect("the odd reading was left out: the same as a clean set-up, within 0.01 dB everywhere", worst < 0.01);
+    sim_glitch_f = 0; keyl("MENU"); }
+}
+#endif
 static int dt_sim_fv2(void) {
   printf("FV2. NanoVNA-F V2 build\n");
   dt_ui_start(); loop_once();
@@ -529,7 +1133,11 @@ static int dt_sim_fv2(void) {
 
   printf("Calibrate\n");
   dt_go(V_CAL_SETUP, 0); dt_build_model();
+#ifdef DT_2PORT
+  expect("four ranges, the fourth 1 to 3 GHz, then the PORT 2 set-up", M.n_items == 5 && !strcmp(M.items[3].label, "1 to 3 GHz") && !strcmp(M.items[4].label, "PORT 2 set-up"));
+#else
   expect("four ranges, the fourth 1 to 3 GHz", M.n_items == 4 && !strcmp(M.items[3].label, "1 to 3 GHz"));
+#endif
   snap("fv2_cal_setup");
   dt_select(); expect_view(V_CAL_STEP, -1);
   expect("sweep set to 1.5-31 MHz, 201 points", frequency0 == 1500000 && frequency1 == 31000000 && sweep_points == 201);
@@ -635,7 +1243,11 @@ static int dt_sim_fv2(void) {
     for (int i = 0; i < M.n_items; i++)
       if (strstr(M.items[i].label, "SD") || !strcmp(M.items[i].label, "Brightness") || !strcmp(M.items[i].label, "Generator chip") ||
           !strcmp(M.items[i].label, "Screen") || !strcmp(M.items[i].label, "Firmware update")) other++;
+#ifdef DT_2PORT
+    expect("seven settings (Port 2 test added), none for hardware the F V2 lacks", M.n_items == 7 && other == 0); }
+#else
     expect("six settings, none for hardware the F V2 lacks", M.n_items == 6 && other == 0); }
+#endif
   expect("touch calibration is the F V2's own", !strcmp(M.items[S_TOUCH].value, "3 crosses"));
   snap("fv2_settings");
   dt_go(V_ABOUT, 0); dt_build_model();
@@ -662,6 +1274,9 @@ static int dt_sim_fv2(void) {
   snap("fv2_about");
   dt_select_band(5); dt_band = 5; dt_go(V_MENU, M_CHECK); snap("fv2_menu");
   fv2_callsign();
+#ifdef DT_2PORT
+  fv2_twoport();
+#endif
 
   printf("\n%s: %d failure(s)\n", fails ? "FAILED" : "ALL PASSED", fails);
   return fails != 0;
@@ -669,6 +1284,7 @@ static int dt_sim_fv2(void) {
 #endif
 
 int main(int argc, char **argv) {
+  setvbuf(stdout, NULL, _IOLBF, 0);      // in order with any sanitizer report
 #if defined(DT_FV2)
   return dt_sim_fv2();
 #elif defined(DT_V2)

@@ -1,5 +1,42 @@
 # Dude Tested firmware changelog
 
+## DipStick for the NanoVNA-F V2, V0.17-2P.3 (test build: PORT 2 tests)
+- Balun Check: the ratio comes from the bands where the balun loses under 1 dB (2 with
+  PAIR). It used the middle of all ten, so a good 4:1 losing a lot on the top bands
+  read "3.1:1 lossy, so not exact" under EXCELLENT on a Rev.C unit. Under three such
+  bands it still says lossy.
+- Balun Check: the reactance hint says which way it leans. Inductive on 160m to 40m:
+  more turns or more core. Capacitive there, from the low-impedance side: check the
+  wiring (a miswired 4:1 unun read 12 - j29 ohm on 160m). It said "more turns" for both.
+- PAIR (Balun Check, Loss / Gain) is lit only when it is on; it looked on all the time.
+- Steadier readings: every PORT 2 test averages up to the last 8 passes at each point
+  (3.9 times less jitter in the simulator); a reading that jumps 2 % or 5 times the
+  noise (a part changed) starts that point over at once.
+- The PORT 2 set-up takes three THRU readings at each point and leaves out one that
+  stands apart (a burst of interference would otherwise sit in every later reading at
+  that frequency).
+- The watchdog is fed through the longer set-up; messages that would run into a chart
+  are caught in the simulator.
+
+## DipStick for the NanoVNA-F V2, V0.17-2P.2 (test build: PORT 2 tests)
+- The PORT 2 tests now build on V0.17 (was V0.14) and sit under Advanced, after the
+  one-port screens; the main menu is upstream's. Keys follow DT-1.16: the way out at the
+  bottom right, the main action just left of it.
+- New: Balun Check. A balun or unun between the ports (coax side on PORT 2): its ratio,
+  the load it suits, and its own loss on each HF band with the 50 ohm mismatch taken
+  out, rated, with the heat at 100 W; S21 gets the enhanced-response correction from the
+  HF ALL calibration's source match. PAIR for two back to back. High ratios (49:1, 64:1)
+  get the resistor test instead.
+- Port 2 test: IN USE in the plain colour (the green one read badly on a Rev.C screen),
+  and the note no longer says the path should read near Reference (a Rev.C reads 14 dB
+  above it, 65 dB above its cable-off level).
+- Rev.C: the screens and menus are built with -Os to fit its 176 KB.
+- Simulator: baluns and ununs (1:1 to 49:1, lossy, turned round, back to back) with
+  ports that are not quite 50 ohm; tests press keys by their labels.
+- From V0.14-2P.1: Choke Check, Loss / Gain and Filter Check; the PORT 2 set-up (THRU,
+  then FLOOR), kept through power-off, also under Calibrate; Settings > Port 2 test; a
+  simulator check that every character drawn has a glyph in its font.
+
 ## DT-1.16 (4" NanoVNA-H4)
 - **MENU and BACK are always the last key, at the bottom right** (issue #100,
   asked for by mikepesh). The key that leaves a screen sat in five different

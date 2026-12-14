@@ -23,6 +23,10 @@
 #include "hw.h"
 #include "rf.h"
 #include "dt_gfx.h"
+typedef uint32_t freq_t;
+#ifdef DT_2PORT
+#include "../vna_modules/dt_twoport.h"
+#endif
 
 //------------------------------------------------------------------------------
 // The NanoVNA-D names DipStick is written against
@@ -149,7 +153,7 @@ typedef struct {
   uint32_t magic;
   uint8_t _reserved[4];                             // DipStick's own settings (theme, flags, band)
   uint8_t _brightness, _band_mode;
-  uint8_t touch_ok, _spare;
+  uint8_t touch_ok, p2_path;                        // p2_path: how the receiver is switched to PORT 2 (was a spare 0)
   int32_t touch[5];                                 // axes swapped, then x and y: reading at the first target, change to the next
   uint32_t checksum;
 } config_t;
@@ -179,10 +183,17 @@ static uint32_t checksum(const void *p, uint32_t len) {
   return v;
 }
 
+#ifdef DT_2PORT
+static int tp_zero_write(void);                     // the two-port set-up shares the settings' sector
+#endif
 static int config_save(void) {
   config.magic = FV2_MAGIC;
   config.checksum = checksum(&config, offsetof(config_t, checksum));
-  return flash2_erase(CONFIG_ADDR, FLASH2_SECTOR) && flash2_write(CONFIG_ADDR, &config, sizeof config) ? 0 : -1;
+  int ok = flash2_erase(CONFIG_ADDR, FLASH2_SECTOR) && flash2_write(CONFIG_ADDR, &config, sizeof config);
+#ifdef DT_2PORT
+  ok = ok && tp_zero_write();
+#endif
+  return ok ? 0 : -1;
 }
 static void config_load(void) {
   const config_t *c = (const config_t *)CONFIG_ADDR;
@@ -386,6 +397,77 @@ static void cal_done(void) {
   cal_status |= CALSTAT_APPLY;
 }
 
+#ifdef DT_2PORT
+//------------------------------------------------------------------------------
+// Two-port tests (vna_modules/dt_twoport.h). The engine is vna_modules/dt_tpengine.c,
+// shared with the PC simulator; here are the parts that touch this board. The set-up
+// of the user's leads is kept in the settings' flash sector, after the settings.
+//------------------------------------------------------------------------------
+#define TPZ_ADDR     (CONFIG_ADDR + 0x40u)
+#define NSAMP_2P     (NSAMP_CAL / 2)                // live: 1 ms a reading (Rev.C, Rev.D alike)
+#define TP_BUF_A     measured[0]                    // free while the set-up runs (the S11 sweep starts again after)
+#define TP_BUF_B     measured[1]
+#define TP_OUT       measured[1]
+#define TP_S11       measured[0]                    // Balun Check: S11 beside each S21 (no S11 sweep runs meanwhile)
+static int tp_hw_s21(freq_t f, float d[2], int slow) {
+  cf_t g;
+  wdt_feed();                                       // the set-up's three readings a point make long loops
+  rf_set_freq(f);
+  int ok = rf_measure_s21(&g, slow ? NSAMP_CAL : NSAMP_2P);
+  d[0] = g.re; d[1] = g.im;
+  return ok;
+}
+// Balun Check: S11 through the loaded calibration (raw if there is none), raw S21, and the
+// calibration's source match at f (0 without one) for the engine's enhanced-response correction
+static int tp_hw_both(freq_t f, float s11[2], float s21[2], float es[2]) {
+  cf_t g, t;
+  wdt_feed();
+  rf_set_freq(f);
+  int ok = rf_measure_both(&g, &t, NSAMP_2P);
+  s21[0] = t.re; s21[1] = t.im;
+  float d[2] = {g.re, g.im};
+  es[0] = es[1] = 0;
+  if (ok && (cal_status & CALSTAT_APPLY)) {
+    float c[3][2];
+    cal_interpolate(f, c);
+    apply_error_term(d, c);
+    es[0] = c[ETERM_ES][0]; es[1] = c[ETERM_ES][1];
+  }
+  s11[0] = d[0]; s11[1] = d[1];
+  return ok;
+}
+static int tp_hw_input(void) { input_poll(); return operation_requested != 0; }
+static void tp_hw_keep(void) { config_save(); }
+static void tp_hw_probe(float *db, uint8_t *clip) {
+  rf_set_freq(TP_PROBE_HZ);
+  rf_probe(db, clip, NSAMP_CAL);
+  for (int i = 0; i < 20; i++) {                    // about 5 a second; still quick to answer a key
+    delay_ms(10);                                   // (delay_ms also feeds the watchdog)
+    if (tp_hw_input()) break;
+  }
+}
+#include "../vna_modules/dt_tpengine.c"
+_Static_assert(sizeof(config_t) <= 0x40, "the settings fit ahead of the two-port set-up");
+_Static_assert(0x40 + sizeof(tp_zero_t) <= FLASH2_SECTOR, "settings and two-port set-up share one sector");
+_Static_assert(RF_P2_PATHS == TP_P2_PATHS, "Port 2 test lists every path");
+
+static int tp_zero_write(void) {
+  if (tpz.magic != TP_MAGIC) return 1;              // nothing to keep
+  tpz.checksum = checksum(&tpz, offsetof(tp_zero_t, checksum));
+  return flash2_write(TPZ_ADDR, &tpz, sizeof tpz);
+}
+static void tp_zero_load(void) {
+  const tp_zero_t *z = (const tp_zero_t *)TPZ_ADDR;
+  if (tp_zero_ok(z) && z->checksum == checksum(z, offsetof(tp_zero_t, checksum))) tpz = *z;
+}
+int  tp_p2_path(void) { return config.p2_path < TP_P2_PATHS ? config.p2_path : 0; }
+void tp_set_p2_path(int k) {
+  config.p2_path = (uint8_t)(k >= 0 && k < TP_P2_PATHS ? k : 0);
+  rf_set_p2_path(config.p2_path);
+  config_save();
+}
+#endif
+
 // Readouts the analyzer asks the firmware for
 static float linear(const float *v) { return sqrtf(v[0] * v[0] + v[1] * v[1]); }
 static inline void vna_sincosf(float a, float *sn, float *cs) { a *= 2 * VNA_PI; *sn = sinf(a); *cs = cosf(a); }
@@ -582,6 +664,7 @@ void dt_ui_enter(void);
 
 static void drive_sector(uint32_t sector, uint8_t *buf) { spi_flash_read(sector * 512u, buf, 512); }
 
+
 //------------------------------------------------------------------------------
 #define SCB_VTOR     REG(0xE000ED08)
 #define SYST_CSR     REG(0xE000E010)
@@ -655,6 +738,10 @@ int main(void) {
 #endif
 
   config_load();
+#ifdef DT_2PORT
+  rf_set_p2_path(config.p2_path);
+  tp_zero_load();
+#endif
   if (load_properties(0)) {                 // like NanoVNA-D: start on the first saved calibration, if there is one
     set_sweep_points(101);
     frequency0 = 13825000; frequency1 = 14525000;
@@ -667,7 +754,13 @@ int main(void) {
   dt_ui_start();
   redraw_request = REDRAW_ALL;
   for (;;) {
-    bool completed = sweep(true);
+    bool completed;
+#ifdef DT_2PORT
+    if (tp_probing) completed = tp_probe_run();      // Settings > Port 2 test
+    else if (tp_lo >= 0) completed = tp_sweep();     // a two-port screen is open
+    else
+#endif
+    completed = sweep(true);
     input_poll();
     dt_ui_input();
     operation_requested = OP_NONE;

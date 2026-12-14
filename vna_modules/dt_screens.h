@@ -28,6 +28,11 @@ enum {
   DT_SCR_CABLE,        // cable length, loss and far end
   DT_SCR_HELP,         // help text for a screen (note), paragraphs split by '\n'
   DT_SCR_COAXT,        // Coax Test: length, open, short, Z0 and VF
+  DT_SCR_CHOKE,        // Choke Check (PORT 2 tests, DT_2PORT builds only)
+  DT_SCR_LOSS,         // Loss / Gain
+  DT_SCR_FILTER,       // Filter Check
+  DT_SCR_TPSETUP,      // PORT 2 set-up: THRU, FLOOR
+  DT_SCR_BALUN,        // Balun Check
 };
 
 enum { DT_CHART_SWR = 0, DT_CHART_SMITH, DT_CHART_RX, DT_CHART_COUNT };
@@ -42,8 +47,13 @@ enum { DT_CHART_SWR = 0, DT_CHART_SMITH, DT_CHART_RX, DT_CHART_COUNT };
 #define DTM_OPEN       0x40
 #define DTM_VALID      0x80
 
+#ifdef DT_2PORT
+#define DT_LIST_MAX   13             // the Port 2 test pushes the F V2's hidden settings one place on
+#else
 #define DT_LIST_MAX   12
+#endif
 extern uint8_t dt_help_clipped;      // set by the last help page drawn if any of its text did not make it
+extern uint8_t dt_msg_clipped;       // set when a PORT 2 screen's message runs past its space (cleared by the simulator)
 #define DT_COAX_LIST_MAX 12          // Cable Check selector: one row per coax type
 // Glyphs outside ASCII in the DipStick fonts
 #define OHM    "\x7f"
@@ -75,6 +85,7 @@ typedef struct {
   // DT_KEY_DOWN / DT_KEY_UP draw as a triangle instead of text.
   const char *keys[5];
   uint8_t key_wide_last;       // 1: the main action (last in keys[]) takes double width
+  uint8_t key_plain_last;      // 1: the last key is a switch that is off: drawn like the others, not lit
   // antenna check
   uint8_t flags;
   float swr, r, x, swr_edge_lo, swr_edge_hi;   // swr: best (at the dip); r, x: at the dip
@@ -145,6 +156,38 @@ typedef struct {
   uint8_t cal_band_n;
   // about
   const char *version;
+#ifdef DT_2PORT
+  // PORT 2 tests: Choke Check, Loss / Gain, Filter Check (charts in ca / cb, chart_n, mk, mk_f, f0 / f1)
+  uint8_t tp_ready;            // the leads are set up; 0: the screen asks for the set-up (message in tp_msg)
+  uint8_t tp_have;             // a sweep has come in since the screen opened
+  const char *tp_head;         // hero caption, e.g. "CHOKING ON 160m"
+  const char *tp_big;          // hero number: the huge font has digits, '.', '-' and '>' only
+  const char *tp_unit;         // after the number, e.g. "k" OHM or "dB"
+  const char *tp_tag;          // verdict on the right, e.g. "GOOD"
+  const char *tp_sub;          // under it, e.g. "R 3.9k: resistive"
+  uint8_t tp_tag_c;            // colour of the verdict and the big number's meaning: 0 text, 1 good, 2 warn, 3 muted
+  uint8_t tp_stars;
+  uint8_t tp_n, tp_sel;        // band rows (Loss / Gain) or cells (Choke Check), the picked one
+  const char *tp_l[DT_LIST_MAX], *tp_v[DT_LIST_MAX], *tp_v2[DT_LIST_MAX];
+  uint8_t tp_c[DT_LIST_MAX];   // colour of each value, as tp_tag_c
+  const char *tp_xl[3], *tp_xv[3];   // rows under the bands (Loss / Gain) or the hero (Filter Check)
+  uint8_t tp_xn;
+  const char *tp_msg;          // advice under everything, or NULL
+  uint8_t tp_msg_warn;
+  uint8_t tp_scale;            // Filter Check: 0 = 80 dB tall, 1 = the top 12 dB
+  uint8_t tp_zoom;             // Filter Check: 0 log 0.5 MHz to 1 GHz; else even steps from f0 to f1
+  float tp_top, tp_bot;        // Filter Check: dB at the chart's top and bottom
+  const int16_t *tp_hold;      // HOLD: the held curve, as ca[] (choke: 1000 log10 ohm; filter: dB x 100), or NULL
+  const char *tp_was;          // HOLD: the held reading where the hero looks, e.g. "was 3.1k" OHM
+  uint8_t tp_step, tp_busy;    // set-up: 0 THRU, 1 FLOOR, 2 done; measuring now
+  uint8_t tp_floor_skipped;
+  // Balun Check (also tp_head..tp_sub for the picked band, tp_l / tp_v per band, ca[] the ratio across HF)
+  const char *bl_ratio;        // e.g. "4:1"
+  const char *bl_for;          // e.g. "for 12.5 ohm loads"
+  const char *bl_z;            // what PORT 1 sees on the picked band, e.g. "196 + j8 ohm"
+  float bl_ref;                // the ratio it is taken to be: a line on the chart
+  uint8_t bl_nocal;            // no calibration covers HF: the screen asks for one
+#endif
 } dt_model_t;
 
 // Build the display list for the model's screen (call dt_gfx_render after)
@@ -177,6 +220,22 @@ int dt_coax_hit(const dt_model_t *m, int x, int y);
 #define DT_CHART_PH   270
 // Sample nearest a touch on the chart, or -1
 int dt_chart_hit(const dt_model_t *m, int x, int y);
+#ifdef DT_2PORT
+// PORT 2 test screens: where things are, for touch
+#define DT_TP_HERO_H     100
+#define DT_CHOKE_CELL_Y  (DT_STATUS_H + DT_TP_HERO_H)    // two columns of band cells under the hero
+#define DT_CHOKE_CELL_H  24
+#define DT_LOSS_ROW_Y    (DT_STATUS_H + DT_TP_HERO_H)    // band rows under the hero
+#define DT_LOSS_ROW_H    22
+#define DT_FILT_Y        172                              // Filter Check's chart
+#define DT_FILT_H        (236 + DT_KEYS_Y - 444)          // (the F V2's taller screen gives it 24 more lines)
+#define DT_FILT_X        12
+#define DT_FILT_W        296
+#define DT_BALUN_RATIO_H 34                               // Balun Check: the ratio row under the hero,
+#define DT_BALUN_CELL_Y  (DT_STATUS_H + DT_TP_HERO_H + DT_BALUN_RATIO_H)   // then band cells as Choke Check's
+// Band cell or row under a touch (-1 none), and Filter Check's chart sample under one (-1 none)
+int dt_tp_hit(const dt_model_t *m, int x, int y);
+#endif
 
 // Frequency keypad: 3 x 4 grid of 1-9, ".", 0, backspace
 #define DT_KP_LEN     10

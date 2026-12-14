@@ -170,8 +170,22 @@ int dt_text_width(const dt_font_t *f, const char *s) {
   return (text_width_px(f, s) * 2 + DT_SCALE2 - 1) / DT_SCALE2;
 }
 
+#ifdef DT_GLYPH_CHECK
+// Simulator only: count characters a font has no glyph for (the fonts are cut down to what the screens use)
+int dt_gfx_missing;
+const char *dt_gfx_missing_text;
+static void glyph_check(const dt_font_t *f, const char *s) {
+  for (const unsigned char *q = (const unsigned char *)s; *q; q++) {
+    if (*q == ' ') continue;
+    if (*q < f->first || *q > f->last || f->g[*q - f->first].adv == 0) { dt_gfx_missing++; dt_gfx_missing_text = s; return; }
+  }
+}
+#endif
 void dt_text(int x, int y, const dt_font_t *f, dt_color_t c, int align, const char *s) {
   if (!s || !*s) return;
+#ifdef DT_GLYPH_CHECK
+  glyph_check(f, s);
+#endif
   int w = text_width_px(f, s);
   x = DT_PX(x);
   if (align == DT_CENTER) x -= w / 2;
