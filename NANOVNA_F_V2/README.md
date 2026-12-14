@@ -172,6 +172,24 @@ back. Touch works everywhere too. The first start asks for three taps to line
 the touch panel up. Then start with **Calibrate**: nothing is calibrated out of
 the box.
 
+### Screenshots
+
+Hold a finger on the top bar for about a second. The screen is saved on the update
+drive as `SHOT001.PNG`, `SHOT002.PNG` and on (the next number after the highest one
+there), and the top bar says `SAVED SHOT001.PNG` for a few seconds, or what went wrong.
+To copy them off, switch on holding the middle button: the drive shows on the computer
+with the pictures on it. Each is a 480 x 798 PNG of the screen, about 60 to 90 KB, so
+the drive holds well over a hundred. Delete them from the computer when done.
+
+How: the screen is drawn from a display list (`dt_gfx.c`), so `shot.c` draws it again,
+four lines at a time, into a PNG (one deflate block with the fixed codes, runs copied
+from the pixel before or the line above), and writes it to the drive's FAT12 or FAT16
+in an order that can't leave the drive broken: the data into free clusters, then the
+FAT chains, then the folder entry. The chip erases 4 KB at a time, so each change goes
+through a 4 KB block in RAM, read first unless all of it is free. The simulator tests it
+on five drive layouts against its own FAT reader and PNG decoder, and a drive image it
+writes passes `fsck.fat`. Not in the F V3 build (its drive chip's wiring is not checked).
+
 ### Your call sign on the main menu
 
 As with the stock firmware, put a text file called `callsign.txt` on the update
@@ -179,7 +197,7 @@ drive (the one `update.bin` goes on, see *Installing*) and switch the unit off
 and on. Its text appears on the main menu, above the keys. Up to 50 characters,
 plain letters without accents; a longer file is ignored, as stock does. For
 example: `N0CALL Alex alex@example.com`. Delete the file to remove the line.
-DipStick only reads the drive, it never writes to it. Tested on a Rev.C unit and
+DipStick only reads this file (it writes to the drive only to save a screenshot). Tested on a Rev.C unit and
 on a Rev.D unit. The F V3 build leaves it out for now: how that unit's drive
 chip is wired has not been checked.
 
@@ -288,7 +306,7 @@ the LCD panel's register settings are the values their firmware sends.
 | Low-band source | Si5351 (24 MHz reference), below 135 MHz: CLK1 is the test signal, CLK0 the same plus 150 kHz |
 | High-band source | Two synthesizers with the HMC830 register set (24 MHz reference), 135 MHz up: one for the test signal, one for the same plus 150 kHz |
 | Receiver | One mixer; its 150 kHz output goes to the processor's ADC, sampled at 1.5 MHz (10 samples a cycle) |
-| Storage | 16 MB SPI flash (the bootloader's drive). DipStick only reads `callsign.txt` from it |
+| Storage | 16 MB SPI flash (the bootloader's drive). DipStick reads `callsign.txt` from it and saves screenshots to it |
 
 Flash layout: bootloader `0x08000000` (64 KB), application `0x08010000`, stock
 firmware's settings `0x08048000` to `0x0807FFFF`, second bank `0x08080000` (512 KB).

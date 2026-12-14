@@ -12,6 +12,9 @@
 #include <complex.h>
 #include <stddef.h>
 #include "golden.h"
+#if defined(DT_FV2) && !defined(DT_SHOT)
+#define DT_SHOT                 // the F V2's screenshots (NANOVNA_F_V2/shot.c), onto a simulated drive chip
+#endif
 
 //------------------------------------------------------------------------------
 // Firmware stand-ins
@@ -330,8 +333,15 @@ static int sim_finger_down(void) { return q_touch_phase == 2; }
 static int sim_console_waiting;                     // a console command is queued for the sweep thread
 static bool dt_console_waiting(void) { return sim_console_waiting != 0; }
 static int sim_touch_stuck;                          // a touch sent over USB: it stays down until `release`
+static int q_touch_hold_n = 3;                       // polls a tap stays down (10 ms each)
+static int q_touch_gap_at = -1, q_touch_gap_n;        // a held finger that the panel misses for a few polls
 static int touch_check(void) {
-  if (q_touch_phase == 1) { q_touch_phase = 2; q_touch_hold = 3; return EVT_TOUCH_PRESSED; }
+  if (q_touch_phase == 1) { q_touch_phase = 2; q_touch_hold = q_touch_hold_n; return EVT_TOUCH_PRESSED; }
+  if (q_touch_phase == 2 && q_touch_hold == q_touch_gap_at && q_touch_gap_n > 0) {   // missed: up, then pressed again
+    if (q_touch_gap_n-- == 2) return EVT_TOUCH_RELEASED;
+    if (q_touch_gap_n == 0) { q_touch_hold--; return EVT_TOUCH_PRESSED; }
+    return EVT_TOUCH_NONE;
+  }
   if (q_touch_phase == 2) { if (sim_touch_stuck || q_touch_hold-- > 0) return EVT_TOUCH_DOWN; q_touch_phase = 0; return EVT_TOUCH_RELEASED; }
   return EVT_TOUCH_NONE;
 }
@@ -499,6 +509,48 @@ static bool sim_tp_pass(void) { return false; }
 #include "../../vna_modules/dt_analyzer.c"
 #include "../../vna_modules/dt_ui.c"
 #undef main
+#ifdef DT_SHOT
+//------------------------------------------------------------------------------
+// The update drive's flash chip for screenshots: 16 MB of NOR flash. An erase sets 4 KB to FF; a
+// program only clears bits, inside one 256-byte page. Anything else is counted in sim_nor_bad.
+//------------------------------------------------------------------------------
+#define SIM_NOR_SIZE (16u << 20)
+static uint8_t *sim_nor;
+static int sim_nor_wp;                            // the chip ignores erases and programs (and doesn't say so)
+static int sim_nor_bp;                            // its block-protect bits are set (it says so)
+static int sim_nor_bad, sim_nor_erases, sim_nor_progs, sim_busy_n;
+static void sim_nor_need(void) { if (!sim_nor) { sim_nor = malloc(SIM_NOR_SIZE); memset(sim_nor, 0xFF, SIM_NOR_SIZE); } }
+static void shot_hw_read(uint32_t a, uint8_t *b, uint32_t n) {
+  sim_nor_need();
+  for (uint32_t i = 0; i < n; i++) b[i] = a + i < SIM_NOR_SIZE ? sim_nor[a + i] : 0xFF;
+}
+static int shot_hw_erase(uint32_t a) {
+  sim_nor_need();
+  if ((a & 4095) || a >= SIM_NOR_SIZE) { sim_nor_bad++; return 0; }
+  sim_nor_erases++;
+  if (!sim_nor_wp) memset(sim_nor + a, 0xFF, 4096);
+  return 1;
+}
+static int shot_hw_program(uint32_t a, const uint8_t *b, uint32_t n) {
+  sim_nor_need();
+  if ((a & 255) + n > 256 || a + n > SIM_NOR_SIZE) { sim_nor_bad++; return 0; }
+  sim_nor_progs++;
+  for (uint32_t i = 0; i < n; i++) {
+    if (!sim_nor_wp && (b[i] & ~sim_nor[a + i])) sim_nor_bad++;   // a 0 that should be a 1: not erased first
+    if (!sim_nor_wp) sim_nor[a + i] &= b[i];
+  }
+  return 1;
+}
+static int shot_hw_protected(void) { return sim_nor_bp; }
+static void shot_hw_busy(int pct) { (void)pct; sim_busy_n++; }
+static uint16_t sim_shot_band[4 * DT_DW];
+static uint8_t sim_shot_mem[4096 + 2 * DT_DW + 4096 + 64];   // exactly what shot.c asks for
+#define SHOT_BAND      sim_shot_band
+#define SHOT_BAND_PX   (4 * DT_DW)
+#define SHOT_MEM       sim_shot_mem
+#define SHOT_MEM_SIZE  sizeof sim_shot_mem
+#include "shot.c"
+#endif
 
 //------------------------------------------------------------------------------
 // Test driver
@@ -703,6 +755,347 @@ static void fv2_callsign(void) {
   dt_go(V_SETTINGS, 0); dt_build_model(); expect("only on the main menu", !M.owner);
   dt_owner[0] = 0;
 }
+#ifdef DT_SHOT
+//------------------------------------------------------------------------------
+// Screenshots: drives laid out as a PC or the bootloader leaves them, read back with the tests' own
+// FAT reader, PNG chunk walk and inflater (fixed Huffman), and compared pixel for pixel with the
+// screen drawn again from the same display list
+//------------------------------------------------------------------------------
+static struct { uint32_t fat, spf, nfat, root, nroot, data, nclus, cbytes, fat16, vol, tot; } sd;
+static uint16_t sd_u16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+static void sd_w16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void sd_w32(uint8_t *p, uint32_t v) { sd_w16(p, v); sd_w16(p + 2, v >> 16); }
+static uint32_t sd_fat_get_k(uint32_t k, uint32_t c) {
+  const uint8_t *f = sim_nor + sd.fat + k * sd.spf * 512;
+  if (sd.fat16) return sd_u16(f + 2 * c);
+  uint32_t v = sd_u16(f + c + c / 2);
+  return (c & 1) ? v >> 4 : v & 0xFFF;
+}
+static uint32_t sd_fat_get(uint32_t c) { return sd_fat_get_k(0, c); }
+static void sd_fat_set(uint32_t c, uint32_t v) {   // in every FAT
+  for (uint32_t k = 0; k < sd.nfat; k++) {
+    uint8_t *f = sim_nor + sd.fat + k * sd.spf * 512;
+    if (sd.fat16) { sd_w16(f + 2 * c, v); continue; }
+    uint8_t *p = f + c + c / 2;
+    if (c & 1) { p[0] = (uint8_t)((p[0] & 0x0F) | (v << 4)); p[1] = (uint8_t)(v >> 4); }
+    else { p[0] = (uint8_t)v; p[1] = (uint8_t)((p[1] & 0xF0) | ((v >> 8) & 0x0F)); }
+  }
+}
+static uint32_t sd_eoc(void) { return sd.fat16 ? 0xFFFF : 0xFFF; }
+static int sd_is_eoc(uint32_t v) { return v >= (sd.fat16 ? 0xFFF8u : 0xFF8u); }
+// A drive: vol = the volume's first sector (0: no partition table), tot sectors (0: to the chip's end),
+// sectors per cluster, reserved sectors, root entries, FATs. Old data (not FF) everywhere else, as on a
+// drive that has been used: free clusters are not erased.
+static void sim_format(uint32_t vol, uint32_t tot, uint32_t spc, uint32_t res, uint32_t nroot, uint32_t nfat) {
+  sim_nor_need();
+  for (uint32_t i = 0; i < SIM_NOR_SIZE; i++) sim_nor[i] = (uint8_t)((i * 2654435761u) >> 24);
+  if (!tot) tot = 32768 - vol;
+  uint32_t rs = nroot * 32 / 512, spf = 1, nclus;
+  int fat16;
+  for (;;) {
+    nclus = (tot - res - nfat * spf - rs) / spc;
+    fat16 = nclus >= 4085;
+    if ((fat16 ? (nclus + 2) * 2 : ((nclus + 2) * 3 + 1) / 2) <= spf * 512) break;
+    spf++;
+  }
+  memset(sim_nor + vol * 512, 0, (res + nfat * spf + rs) * 512);   // boot, reserved, FATs, root folder
+  uint8_t *b = sim_nor + vol * 512;
+  b[0] = 0xEB; b[1] = 0x3C; b[2] = 0x90; memcpy(b + 3, "MSDOS5.0", 8);
+  sd_w16(b + 11, 512); b[13] = (uint8_t)spc; sd_w16(b + 14, res); b[16] = (uint8_t)nfat; sd_w16(b + 17, nroot);
+  if (tot < 65536) sd_w16(b + 19, tot); else sd_w32(b + 32, tot);
+  b[21] = 0xF8; sd_w16(b + 22, spf); sd_w16(b + 24, 63); sd_w16(b + 26, 255); sd_w32(b + 28, vol);
+  b[36] = 0x80; b[38] = 0x29; sd_w32(b + 39, 0x1234ABCD); memcpy(b + 43, "NO NAME    ", 11);
+  memcpy(b + 54, fat16 ? "FAT16   " : "FAT12   ", 8); b[510] = 0x55; b[511] = 0xAA;
+  if (vol) {                                       // a partition table in front of it
+    memset(sim_nor, 0, 512);
+    uint8_t *e = sim_nor + 0x1BE;
+    e[4] = fat16 ? 0x06 : 0x01; sd_w32(e + 8, vol); sd_w32(e + 12, tot);
+    sim_nor[510] = 0x55; sim_nor[511] = 0xAA;
+  }
+  sd.vol = vol; sd.tot = tot; sd.fat16 = (uint32_t)fat16; sd.nfat = nfat; sd.spf = spf; sd.nroot = nroot;
+  sd.fat = (vol + res) * 512; sd.root = sd.fat + nfat * spf * 512; sd.data = sd.root + rs * 512;
+  sd.nclus = nclus; sd.cbytes = spc * 512;
+  sd_fat_set(0, fat16 ? 0xFFF8 : 0xFF8); sd_fat_set(1, sd_eoc());
+}
+static uint8_t *sd_entry(uint32_t i) { return sim_nor + sd.root + 32 * i; }
+static uint8_t *sd_cluster(uint32_t c) { return sim_nor + sd.data + (c - 2) * sd.cbytes; }
+static uint8_t sd_pat(uint8_t seed, uint32_t i) { return (uint8_t)(seed + i * 7 + (i >> 9)); }
+// A file in the root folder: n bytes of a pattern, on the free clusters from 'from' on, one in every 'step'
+static void sim_put_file(const char *name83, uint32_t n, uint32_t from, uint32_t step, uint8_t seed) {
+  uint32_t slot = 0;
+  while (sd_entry(slot)[0] && sd_entry(slot)[0] != 0xE5) slot++;
+  uint8_t *e = sd_entry(slot);
+  memset(e, 0, 32); memcpy(e, name83, 11); e[11] = 0x20; sd_w32(e + 28, n);
+  uint32_t prev = 0, c = from, done = 0;
+  while (done < n) {
+    while (sd_fat_get(c)) c++;
+    if (prev) sd_fat_set(prev, c); else sd_w16(e + 26, c);
+    sd_fat_set(c, sd_eoc());
+    uint8_t *d = sd_cluster(c);
+    for (uint32_t i = 0; i < sd.cbytes; i++, done++) d[i] = done < n ? sd_pat(seed, done) : 0;
+    prev = c; c += step;
+  }
+}
+// The tests' own reader: a file's bytes, following its chain (NULL if it isn't there or its chain is wrong)
+static uint8_t *sim_get_file(const char *name83, uint32_t *n) {
+  for (uint32_t i = 0; i < sd.nroot; i++) {
+    uint8_t *e = sd_entry(i);
+    if (!e[0]) break;
+    if (e[0] == 0xE5 || (e[11] & 0x0F) == 0x0F || memcmp(e, name83, 11)) continue;
+    uint32_t len = sd_u16(e + 28) | (uint32_t)sd_u16(e + 30) << 16, c = sd_u16(e + 26), got = 0;
+    uint8_t *buf = malloc(len + 1);
+    while (got < len) {
+      if (c < 2 || c >= sd.nclus + 2) { free(buf); return NULL; }
+      uint32_t k = len - got < sd.cbytes ? len - got : sd.cbytes;
+      memcpy(buf + got, sd_cluster(c), k); got += k;
+      uint32_t next = sd_fat_get(c);
+      if (got < len) c = next;
+      else if (!sd_is_eoc(next)) { free(buf); return NULL; }   // the chain ends with the file
+    }
+    *n = len;
+    return buf;
+  }
+  return NULL;
+}
+static uint32_t sim_free_clusters(void) { uint32_t n = 0; for (uint32_t c = 2; c < sd.nclus + 2; c++) n += !sd_fat_get(c); return n; }
+// Every FAT the same; every file's chain its right length; no cluster in two chains, none in use outside one
+static int sim_fat_ok(void) {
+  uint8_t *seen = calloc(sd.nclus + 2, 1);
+  int ok = 1;
+  for (uint32_t c = 0; c < sd.nclus + 2 && ok; c++)
+    for (uint32_t k = 1; k < sd.nfat; k++) if (sd_fat_get_k(k, c) != sd_fat_get(c)) { printf("    FAT %u differs at %u\n", k, c); ok = 0; }
+  for (uint32_t i = 0; i < sd.nroot && ok; i++) {
+    uint8_t *e = sd_entry(i);
+    if (!e[0]) break;
+    if (e[0] == 0xE5 || (e[11] & 0x18)) continue;
+    uint32_t len = sd_u16(e + 28) | (uint32_t)sd_u16(e + 30) << 16, need = (len + sd.cbytes - 1) / sd.cbytes, c = sd_u16(e + 26), n = 0;
+    while (need) {
+      if (c < 2 || c >= sd.nclus + 2 || seen[c] || !sd_fat_get(c)) { printf("    %.11s: bad cluster %u\n", e, c); ok = 0; break; }
+      seen[c] = 1; n++;
+      uint32_t next = sd_fat_get(c);
+      if (sd_is_eoc(next)) break;
+      c = next;
+    }
+    if (ok && n != need) { printf("    %.11s: %u clusters, needs %u\n", e, n, need); ok = 0; }
+  }
+  for (uint32_t c = 2; c < sd.nclus + 2 && ok; c++)
+    if (sd_fat_get(c) && !seen[c]) { printf("    cluster %u in use but in no file\n", c); ok = 0; }
+  free(seen);
+  return ok;
+}
+// PNG: the tests' own CRC (a bit at a time), chunk walk and inflater (fixed Huffman blocks only)
+static uint32_t sim_crc(const uint8_t *p, uint32_t n) {
+  uint32_t c = 0xFFFFFFFFu;
+  while (n--) { c ^= *p++; for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1))); }
+  return c ^ 0xFFFFFFFFu;
+}
+static uint32_t sim_be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+typedef struct { const uint8_t *p; uint32_t n, pos, bit; int bad; } inf_t;
+static int inf_bit(inf_t *s) {
+  if (s->pos >= s->n) { s->bad = 1; return 0; }
+  int b = (s->p[s->pos] >> s->bit) & 1;
+  if (++s->bit == 8) { s->bit = 0; s->pos++; }
+  return b;
+}
+static int inf_bits(inf_t *s, int n) { int v = 0; for (int i = 0; i < n; i++) v |= inf_bit(s) << i; return v; }
+static int inf_sym(inf_t *s) {                    // the fixed literal / length code, read from its top bit
+  int c = 0;
+  for (int i = 0; i < 7; i++) c = (c << 1) | inf_bit(s);
+  if (c <= 23) return 256 + c;
+  c = (c << 1) | inf_bit(s);
+  if (c >= 0x30 && c <= 0xBF) return c - 0x30;
+  if (c >= 0xC0 && c <= 0xC7) return 280 + c - 0xC0;
+  c = (c << 1) | inf_bit(s);
+  return c >= 0x190 && c <= 0x1FF ? 144 + c - 0x190 : -1;
+}
+static long sim_inflate(const uint8_t *z, uint32_t zn, uint8_t *out, uint32_t cap) {
+  static const int lb[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+  static const int le[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+  static const int db[30] = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+  if (zn < 6 || (z[0] & 15) != 8 || ((z[0] << 8) | z[1]) % 31) return -1;
+  inf_t s = {z + 2, zn - 6, 0, 0, 0};
+  uint32_t o = 0;
+  int last;
+  do {
+    last = inf_bit(&s);
+    if (inf_bits(&s, 2) != 1) return -1;
+    for (;;) {
+      int sym = inf_sym(&s);
+      if (sym < 0 || s.bad) return -1;
+      if (sym < 256) { if (o >= cap) return -1; out[o++] = (uint8_t)sym; continue; }
+      if (sym == 256) break;
+      if (sym > 285) return -1;
+      int len = lb[sym - 257] + inf_bits(&s, le[sym - 257]), dc = 0;
+      for (int k = 0; k < 5; k++) dc = (dc << 1) | inf_bit(&s);
+      if (dc > 29) return -1;
+      uint32_t dist = (uint32_t)db[dc] + (uint32_t)inf_bits(&s, dc < 4 ? 0 : (dc >> 1) - 1);
+      if (s.bad || dist > o || o + (uint32_t)len > cap) return -1;
+      for (int k = 0; k < len; k++, o++) out[o] = out[o - dist];
+    }
+  } while (!last);
+  uint32_t a = 1, b = 0;
+  for (uint32_t i = 0; i < o; i++) { a = (a + out[i]) % 65521; b = (b + a) % 65521; }
+  return (b << 16 | a) == sim_be32(z + zn - 4) ? (long)o : -1;
+}
+static uint16_t sim_ref[DT_DH * DT_DW];           // the screen drawn again, RGB565, to compare with
+static void sim_ref_flush(int y, int h, const uint16_t *buf) {
+  for (int i = 0; i < h * DT_DW; i++) sim_ref[y * DT_DW + i] = (uint16_t)(buf[i] >> 8 | buf[i] << 8);
+}
+// 1 if the bytes are a PNG of exactly the screen in sim_ref
+static int sim_png_is_screen(const uint8_t *f, uint32_t n) {
+  if (n < 8 || memcmp(f, "\x89PNG\r\n\x1a\n", 8)) { printf("    not a PNG\n"); return 0; }
+  uint8_t *z = malloc(n);
+  uint32_t pos = 8, zn = 0;
+  int ihdr = 0, iend = 0;
+  while (pos + 12 <= n && !iend) {
+    uint32_t len = sim_be32(f + pos);
+    const uint8_t *t = f + pos + 4;
+    if (pos + 12 + len > n || sim_crc(t, 4 + len) != sim_be32(t + 4 + len)) { printf("    bad chunk at %u\n", pos); free(z); return 0; }
+    if (!memcmp(t, "IHDR", 4)) ihdr = len == 13 && sim_be32(t + 4) == DT_DW && sim_be32(t + 8) == DT_DH && t[12] == 8 && t[13] == 2 && !t[14] && !t[15] && !t[16];
+    if (!memcmp(t, "IDAT", 4)) { memcpy(z + zn, t + 4, len); zn += len; }
+    if (!memcmp(t, "IEND", 4)) iend = 1;
+    pos += 12 + len;
+  }
+  uint32_t line = 3 * DT_DW + 1, want = DT_DH * line;
+  uint8_t *raw = malloc(want);
+  long got = ihdr && iend && pos == n ? sim_inflate(z, zn, raw, want) : -1;
+  int ok = got == (long)want, bad = -1;
+  for (uint32_t y = 0; ok && y < DT_DH; y++) {
+    const uint8_t *r = raw + y * line;
+    if (r[0]) { ok = 0; bad = (int)y; break; }
+    for (uint32_t x = 0; x < DT_DW; x++) {
+      const uint8_t *q = r + 1 + 3 * x;
+      uint16_t s = sim_ref[y * DT_DW + x];
+      if (q[0] != ((s >> 11) << 3 | s >> 13) || q[1] != (((s >> 5) & 63) << 2 | ((s >> 9) & 3)) || q[2] != ((s & 31) << 3 | ((s >> 2) & 7))) {
+        ok = 0; bad = (int)y; break;
+      }
+    }
+  }
+  if (!ok) printf("    PNG: ihdr %d iend %d, ends at %u of %u, inflated %ld of %u, first wrong line %d\n", ihdr, iend, pos, n, got, want, bad);
+  free(z); free(raw);
+  return ok;
+}
+// Take one: the file it made, checked against the screen drawn again, and the FAT
+static int sim_shot(const char *want, uint32_t *size) {
+  char name[13] = "", n83[12];
+  int bad0 = sim_nor_bad, r = shot_take(name);
+  if (r != SHOT_OK) { printf("    shot_take: %d\n", r); return 0; }
+  dt_gfx_render(0, DT_H, sim_shot_band, 4 * DT_DW, sim_ref_flush);
+  memset(n83, ' ', 11); n83[11] = 0;
+  const char *dot = strchr(name, '.');
+  if (dot) { memcpy(n83, name, (size_t)(dot - name)); memcpy(n83 + 8, dot + 1, 3); }
+  uint32_t n = 0;
+  uint8_t *f = sim_get_file(n83, &n);
+  int ok = !strcmp(name, want) && f && sim_png_is_screen(f, n) && sim_nor_bad == bad0 && sim_fat_ok();
+  if (!ok) printf("    %s (wanted %s): file %s, %u bytes, NOR misuse %d\n", name, want, f ? "found" : "missing", n, sim_nor_bad - bad0);
+  if (size) *size = n;
+  free(f);
+  return ok;
+}
+static int sim_file_is(const char *name83, uint32_t n, uint8_t seed) {   // put by sim_put_file, unchanged
+  uint32_t got = 0;
+  uint8_t *f = sim_get_file(name83, &got);
+  int ok = f && got == n;
+  for (uint32_t i = 0; ok && i < n; i++) ok = f[i] == sd_pat(seed, i);
+  free(f);
+  return ok;
+}
+static void fv2_shots(void) {
+  printf("Screenshots\n");
+  uint32_t sz = 0, free0;
+  char nm[13];
+  dt_go(V_MENU, M_CHECK); dt_render();
+  // FAT12, 8 KB clusters, the stock update.bin and callsign.txt on it
+  sim_format(0, 0, 16, 1, 512, 2);
+  expect("drive 1 is FAT12", !sd.fat16);
+  sim_put_file("UPDATE  BIN", 166512, 2, 1, 11); sim_put_file("CALLSIGNTXT", 6, 2, 1, 22);
+  free0 = sim_free_clusters();
+  int erases = sim_nor_erases, busy = sim_busy_n;
+  expect("FAT12, 8 KB clusters: the main menu as SHOT001.PNG, pixel for pixel, the FAT in order", sim_shot("SHOT001.PNG", &sz));
+  printf("    %u bytes, %u clusters, %d 4 KB erases\n", sz, free0 - sim_free_clusters(), sim_nor_erases - erases);
+  expect("...small (under 120 KB), progress shown along the way", sz > 1000 && sz < 120000 && sim_busy_n - busy > 50);
+  expect("...update.bin and callsign.txt untouched", sim_file_is("UPDATE  BIN", 166512, 11) && sim_file_is("CALLSIGNTXT", 6, 22));
+  dt_select_band(5); dt_band = 5; dt_go(V_CHECK, 0); loop_once(); dt_render();
+  expect("Antenna Check, curve and all: SHOT002.PNG", sim_shot("SHOT002.PNG", &sz));
+  printf("    %u bytes\n", sz);
+  // FAT16, 4 KB clusters (a 16 MB drive formatted on a PC)
+  sim_format(0, 0, 8, 1, 512, 2);
+  expect("drive 2 is FAT16", sd.fat16);
+  sim_put_file("UPDATE  BIN", 166512, 2, 1, 11);
+  expect("FAT16, 4 KB clusters: SHOT001.PNG", sim_shot("SHOT001.PNG", NULL) && sim_file_is("UPDATE  BIN", 166512, 11));
+  // FAT16 behind a partition table, 2 KB clusters, every other one in use: the file hops over other
+  // files' clusters, and keeps what shares a 4 KB block with them
+  sim_format(63, 0, 4, 4, 512, 2);
+  sim_put_file("UPDATE  BIN", 200000, 2, 2, 33); sim_put_file("NOTES   TXT", 70000, 3, 3, 44);
+  expect("FAT16 with a partition table, scattered free clusters: SHOT001.PNG", sim_shot("SHOT001.PNG", NULL));
+  expect("...the other files untouched", sim_file_is("UPDATE  BIN", 200000, 33) && sim_file_is("NOTES   TXT", 70000, 44));
+  // FAT16, 512-byte clusters (eight to a 4 KB block), every third one taken, one FAT, data off the 4 KB grid
+  sim_format(0, 0, 1, 3, 256, 1);
+  sim_put_file("UPDATE  BIN", 150000, 2, 3, 55);
+  expect("FAT16, 512-byte clusters, one FAT: SHOT001.PNG, update.bin untouched", sim_shot("SHOT001.PNG", NULL) && sim_file_is("UPDATE  BIN", 150000, 55));
+  // FAT12, 4 KB clusters on an 8 MB volume (its entries cross bytes and blocks), a short root folder that
+  // shares a block with the data; what lies past the volume's end stays as it was
+  sim_format(0, 16000, 8, 1, 112, 2);
+  expect("drive 5 is FAT12", !sd.fat16);
+  sim_put_file("UPDATE  BIN", 166512, 2, 2, 66);
+  uint8_t *tail = malloc(SIM_NOR_SIZE - 16000 * 512);
+  memcpy(tail, sim_nor + 16000 * 512, SIM_NOR_SIZE - 16000 * 512);
+  expect("FAT12 8 MB volume, 4 KB clusters, every other one used: SHOT001.PNG", sim_shot("SHOT001.PNG", NULL) && sim_file_is("UPDATE  BIN", 166512, 66));
+  expect("...and past the volume, the chip unchanged", !memcmp(tail, sim_nor + 16000 * 512, SIM_NOR_SIZE - 16000 * 512));
+  free(tail);
+  // Numbering: after the highest SHOT on the drive, into a deleted entry's slot
+  sim_format(0, 0, 16, 1, 512, 2);
+  sim_put_file("SHOT009 PNG", 100, 2, 1, 1); sim_put_file("SHOT003 PNG", 100, 2, 1, 2); sim_put_file("OTHER   TXT", 100, 2, 1, 3);
+  sd_fat_set(sd_u16(sd_entry(1) + 26), 0); sd_entry(1)[0] = 0xE5;   // SHOT003 deleted on a PC
+  expect("after SHOT009 comes SHOT010.PNG", sim_shot("SHOT010.PNG", NULL));
+  expect("...in the deleted entry's slot", !memcmp(sd_entry(1), "SHOT010 PNG", 11));
+  // Full, not a drive, write-protected, a chip that ignores writes: an answer, and the drive as it was
+  sim_format(0, 0, 16, 1, 512, 2);
+  sim_put_file("BIG     DAT", (sd.nclus - 3) * sd.cbytes, 2, 1, 5);
+  uint8_t *before = malloc(sd.data);
+  memcpy(before, sim_nor, sd.data);
+  expect("three clusters free (24 KB): DRIVE FULL", shot_take(nm) == SHOT_FULL);
+  expect("...the FATs and the folder as they were, the file intact", !memcmp(before, sim_nor, sd.data) && sim_file_is("BIG     DAT", (sd.nclus - 3) * sd.cbytes, 5));
+  free(before);
+  memset(sim_nor, 0xFF, SIM_NOR_SIZE);
+  expect("a blank chip: NO DRIVE", shot_take(nm) == SHOT_NODRIVE);
+  sim_format(0, 0, 16, 1, 512, 2);
+  sim_nor_bp = 1; expect("its block protection on: COULDN'T SAVE, nothing written", shot_take(nm) == SHOT_WRITE && sim_free_clusters() == sd.nclus);
+  sim_nor_bp = 0; sim_nor_wp = 1;
+  expect("a chip that ignores writes: COULDN'T SAVE (found on reading back)", shot_take(nm) == SHOT_WRITE && sim_free_clusters() == sd.nclus);
+  sim_nor_wp = 0;
+  // On the unit: hold the top bar
+  sim_format(0, 0, 16, 1, 512, 2);
+  sim_put_file("UPDATE  BIN", 166512, 2, 1, 11);
+  dt_go(V_MENU, M_CHECK); loop_once(); dt_render();
+  q_touch_hold_n = 100; tap(250, 8); q_touch_hold_n = 3;   // a second, on the right of the top bar
+  dt_render();
+  expect("held a second: saved, the top bar says SAVED SHOT001.PNG in green", U.view == V_MENU && U.note && M.title && !strcmp(M.title, "SAVED SHOT001.PNG") && M.title_note == 1);
+  { uint32_t n = 0; uint8_t *f = sim_get_file("SHOT001 PNG", &n); expect("...and it's on the drive", f && n > 1000); free(f); }
+  snap("fv2_shot_saved");
+  sim_now += 3500; dt_ui_draw(0);
+  expect("three seconds on, the title is back", !U.note && !strcmp(M.title, "MAIN MENU") && !M.title_note);
+  q_touch_hold_n = 100; q_touch_gap_at = 60; q_touch_gap_n = 2; tap(40, 8); q_touch_hold_n = 3; q_touch_gap_at = -1;
+  expect("held on the title, the panel missing it for 20 ms: still SHOT002.PNG, no help page", U.view == V_MENU && U.note && strstr(U.note, "SHOT002"));
+  sim_now += 3500; dt_ui_draw(0);
+  tap(40, 8);
+  expect("a tap on the title still opens help", U.view == V_HELP);
+  keyl("BACK");
+  memset(sim_nor, 0xFF, SIM_NOR_SIZE);
+  q_touch_hold_n = 100; tap(250, 8); q_touch_hold_n = 3; dt_render();
+  expect("no drive: NO DRIVE FOUND, in the warning colour", M.title && !strcmp(M.title, "NO DRIVE FOUND") && M.title_note == 2);
+  snap("fv2_shot_nodrive");
+  sim_now += 3500; dt_ui_draw(0);
+  if (getenv("SIM_DRIVE_OUT")) {                   // for checks with outside tools (fsck.fat, mtools, an image viewer)
+    sim_format(63, 0, 4, 4, 512, 2);
+    sim_put_file("UPDATE  BIN", 200000, 2, 2, 33);
+    dt_go(V_MENU, M_CHECK); loop_once(); dt_render(); shot_take(nm);
+    dt_select_band(5); dt_band = 5; dt_go(V_CHECK, 0); loop_once(); dt_render(); shot_take(nm);
+    FILE *o = fopen(getenv("SIM_DRIVE_OUT"), "wb");
+    if (o) { fwrite(sim_nor, 1, SIM_NOR_SIZE, o); fclose(o); printf("    drive image written to %s\n", getenv("SIM_DRIVE_OUT")); }
+  }
+}
+#endif
 #ifdef DT_2PORT
 //------------------------------------------------------------------------------
 // PORT 2 tests: set-up, Choke Check, Loss / Gain, Filter Check, Port 2 test
@@ -1276,6 +1669,9 @@ static int dt_sim_fv2(void) {
   fv2_callsign();
 #ifdef DT_2PORT
   fv2_twoport();
+#endif
+#ifdef DT_SHOT
+  fv2_shots();
 #endif
 
   printf("\n%s: %d failure(s)\n", fails ? "FAILED" : "ALL PASSED", fails);

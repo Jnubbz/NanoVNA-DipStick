@@ -89,7 +89,7 @@ static void status_bar(const dt_model_t *m) {
   dt_text(13, 4, &dt_font_bodyb, T->on_accent, DT_CENTER, "DT");
   x = 26;
   int w = dt_text_width(&dt_font_small, m->title) + 14;
-  dt_text(x + 7, 5, &dt_font_small, T->accent_text, DT_LEFT, m->title);
+  dt_text(x + 7, 5, &dt_font_small, m->title_note == 2 ? T->warn : m->title_note ? T->good : T->accent_text, DT_LEFT, m->title);
   if (m->help) {                                      // "?" in a box: tap the title for help
     int hx = x + w - 2;
     dt_frame(hx, 3, 15, 15, 1, T->muted);

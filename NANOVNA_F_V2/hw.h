@@ -72,6 +72,9 @@ void touch_init(void);
 int  touch_raw(int *x, int *y);
 /* The update drive's flash chip, read only (call touch_init first: they share wires) */
 void spi_flash_read(uint32_t addr, uint8_t *buf, uint32_t len);
+uint8_t spi_flash_status(void);                                         /* bits 2-4: write protection */
+int  spi_flash_erase4k(uint32_t addr);                                  /* 1: done */
+int  spi_flash_program(uint32_t addr, const uint8_t *buf, uint32_t len); /* within a 256-byte page; 1: done */
 /* One band of screen pixels, w x h at (x, y); each pixel has its two bytes swapped (as the SPI screens want) */
 void lcd_blit_swapped(int x, int y, int w, int h, const uint16_t *px);
 /* Where settings and calibrations live, 2 KB sectors. Both return 1 when the flash reads back right. */

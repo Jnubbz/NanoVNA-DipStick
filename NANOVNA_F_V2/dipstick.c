@@ -664,6 +664,35 @@ void dt_ui_enter(void);
 
 static void drive_sector(uint32_t sector, uint8_t *buf) { spi_flash_read(sector * 512u, buf, 512); }
 
+#ifdef DT_SHOT
+//------------------------------------------------------------------------------
+// Screenshots (shot.c): the update drive's chip, and the drawing band's memory while one is saved
+//------------------------------------------------------------------------------
+#define SHOT_BAND      spi_buffer                                     // four lines to draw into
+#define SHOT_BAND_PX   (4 * DT_DW)
+#define SHOT_MEM       ((uint8_t *)(void *)(spi_buffer + 4 * DT_DW))  // the rest of the band: 11 KB
+#define SHOT_MEM_SIZE  ((SPI_BUFFER_SIZE - 4 * DT_DW) * 2)
+static void shot_hw_read(uint32_t a, uint8_t *b, uint32_t n) { spi_flash_read(a, b, n); }
+static int shot_hw_erase(uint32_t a) { wdt_feed(); return spi_flash_erase4k(a); }
+static int shot_hw_program(uint32_t a, const uint8_t *b, uint32_t n) { return spi_flash_program(a, b, n); }
+static int shot_hw_protected(void) { return (spi_flash_status() & 0x1C) != 0; }   // its block-protect bits
+// "SAVING 40%" over the title, straight onto the screen: the picture comes from the display list, not from here
+static void shot_hw_busy(int pct) {
+  static int shown = -1;
+  wdt_feed();
+  if (pct < 0) { shown = -1; return; }
+  if (pct / 10 == shown) return;
+  shown = pct / 10;
+  char t[12] = "SAVING ", *p = t + 7;
+  if (shown >= 10) { *p++ = '1'; *p++ = '0'; *p++ = '0'; }
+  else { if (shown) *p++ = (char)('0' + shown); *p++ = '0'; }
+  *p++ = '%'; *p = 0;
+  int x0 = DT_PX(27);
+  fill(x0, UI_Y0, DT_PX(DT_W / 2) - x0, DT_PX(DT_STATUS_H) - 1, C_BG);
+  text(x0 + 10, UI_Y0 + DT_PX(5), &dt_font_small, C_ACCENT, C_BG, 0, t);
+}
+#include "shot.c"
+#endif
 
 //------------------------------------------------------------------------------
 #define SCB_VTOR     REG(0xE000ED08)

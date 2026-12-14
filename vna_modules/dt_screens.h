@@ -76,6 +76,7 @@ typedef struct {
   uint8_t screen, theme;
   // status bar
   const char *title;           // e.g. "ANTENNA CHECK"
+  uint8_t title_note;          // the title is a passing note: 1 good news (green), 2 a problem (warning colour)
   const char *band;            // e.g. "20m" or NULL
   int8_t cal;                  // 1 ok, 2 starter (approximate), 0 none, -1 not shown
   uint8_t help;                // a help page exists: tap the title for it

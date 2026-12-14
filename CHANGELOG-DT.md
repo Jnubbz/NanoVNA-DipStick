@@ -1,6 +1,14 @@
 # Dude Tested firmware changelog
 
-## DipStick for the NanoVNA-F V2, V0.17-2P.3 (test build: PORT 2 tests)
+## DipStick for the NanoVNA-F V2, V0.17-2P.3 (test build: PORT 2 tests, screenshots)
+- **New: screenshots.** Hold a finger on the top bar for a second: the screen is saved
+  as SHOT001.PNG, SHOT002.PNG and on, on the update drive (the one `update.bin` and
+  `callsign.txt` go on); switch on holding the middle button to copy them off. The top
+  bar says SAVED SHOT001.PNG, or what went wrong (NO DRIVE FOUND, DRIVE FULL, TOO MANY
+  SHOTS, COULDN'T SAVE). The picture is the screen's display list drawn again into a
+  PNG, about 60 to 90 KB, a second or two to save. FAT12 or FAT16; the data goes into
+  free clusters first, then the FAT chains, then the folder entry, so nothing can leave
+  the drive broken. A tap on the title still opens its help page.
 - Balun Check: the ratio comes from the bands where the balun loses under 1 dB (2 with
   PAIR). It used the middle of all ten, so a good 4:1 losing a lot on the top bands
   read "3.1:1 lossy, so not exact" under EXCELLENT on a Rev.C unit. Under three such

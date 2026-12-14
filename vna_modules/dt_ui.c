@@ -87,6 +87,11 @@ enum { A_SMITH, A_RX, A_COAXT, A_CHOKE, A_BALUN, A_LOSS, A_FILTER, A_COUNT };
 enum { A_SMITH, A_RX, A_COAXT, A_COUNT };   // the SWR Chart is on the main menu: an SWR curve is a beginner's view too
 #endif
 #define DT_VERSION "DT-1.16"      // shown on the About screen (H4 and V2 builds)
+#ifdef DT_SHOT
+// Screenshots (the NanoVNA-F V2's shot.c, #included after this file): hold the top bar for a moment
+enum { SHOT_OK, SHOT_NODRIVE, SHOT_FULL, SHOT_NONAME, SHOT_WRITE };   // shot_take's answers
+static int shot_take(char *name);          // the screen as last drawn, as SHOTnnn.PNG on the update drive
+#endif
 #ifdef DT_2PORT
 #define DT_FV2_VERSION "V0.17-2P.3"   // with the PORT 2 tests (the same number is in NANOVNA_F_V2/Makefile)
 #else
@@ -245,6 +250,11 @@ static struct {
   freq_t tp_hold_zc;
   uint8_t bl_band, bl_pair;            // Balun Check: the band picked; two of the same, back to back
   int8_t bl_slot;                      // Balun Check: the calibration slot it reads S11 through, -1 none
+#endif
+#ifdef DT_SHOT
+  const char *note;                    // a few seconds in the top bar: "SAVED SHOT001.PNG" or what went wrong
+  uint8_t note_warn;
+  systime_t note_t;
 #endif
 } U;
 
@@ -820,6 +830,10 @@ static const char *dt_help_text(uint8_t view) {
   case V_SETTINGS: return "#SETTINGS\nReference 75 " OHM " is for TV coax and 75 " OHM " antennas: SWR and the Smith chart are worked out against 75 " OHM ". Calibrate with your normal 50 " OHM " LOAD as usual.\n"
                           "#ITU REGION\nPicks the IARU band plan for Antenna Check MODE targets and for band edges that differ by region (40m, 80m, 160m, 2m, 70cm). Region 2 is the Americas default.\n"
                           "#TOUCH CALIBRATION\nUse the stylus or a fingernail, not a fingertip, or taps land a little off.\n"
+#ifdef DT_SHOT
+                          "#SCREENSHOTS\nHold a finger on the top bar for a second: the screen is saved as SHOT001.PNG, SHOT002.PNG and on. "
+                          "Switch on holding the middle button (USB drive mode) to copy them off.\n"
+#endif
 #ifndef DT_V2
                           "#SD CARD\nBack up to SD copies every calibration to the card's DIPSTICK folder."
 #endif
@@ -1716,6 +1730,9 @@ static void dt_render(void) {
   DT_STEP("render v%d", U.view);
   dt_gfx_set_memory(dt_gfx_mem, sizeof dt_gfx_mem);
   dt_build_model();
+#ifdef DT_SHOT
+  if (U.note) { M.title = U.note; M.title_note = U.note_warn ? 2 : 1; M.help = 0; }
+#endif
   DT_STEP(" model ok scr%d stars%d", M.screen, M.stars);
   dt_screen_build(&M);
   DT_STEP(" built %d prims ovf%d", dt_gfx_prim_count(), dt_gfx_overflow());
@@ -1736,6 +1753,9 @@ bool dt_ui_draw(uint16_t redraw) {
       DT_LOG("alive act%d v%d sweeps%u renders%u flushes%u", U.active, U.view, dt_dbg_sweeps, dt_dbg_renders, dt_dbg_flushes); } }
 #endif
   if (!U.active) return false;
+#ifdef DT_SHOT
+  if (U.note && chVTGetSystemTimeX() - U.note_t > MS2ST(3000)) { U.note = NULL; U.dirty = true; }
+#endif
 #ifdef DT_2PORT
   if (redraw & REDRAW_PLOT) {            // a two-port pass (or Port 2 test reading) is not an S11 sweep
     static uint16_t seen;
@@ -2949,9 +2969,40 @@ static void dt_help_open(void) {
   dt_go(V_HELP, 0);
 }
 
+#ifdef DT_SHOT
+// The finger still down after ms? (A tap lets go long before. A resistive panel can miss a reading or
+// two under a steady finger: up for 30 ms is letting go, less is not.)
+static bool dt_touch_held(int ms) {
+  int up = 0;
+  for (int t = 0; t < ms / 10; t++) {
+    int e = touch_check();
+    if (dt_console_waiting()) return false;
+    if (e == EVT_TOUCH_NONE || e == EVT_TOUCH_RELEASED) { if (++up >= 3) return false; }
+    else up = 0;
+    chThdSleepMilliseconds(10);
+  }
+  return up == 0;
+}
+// Save the screen as it is, and say how that went in the top bar for a few seconds
+static void dt_shot(void) {
+  static char saved[24];
+  char name[13];
+  int r = shot_take(name);
+  strcpy(saved, "SAVED "); strcat(saved, name);
+  U.note = r == SHOT_OK ? saved : r == SHOT_NODRIVE ? "NO DRIVE FOUND" : r == SHOT_FULL ? "DRIVE FULL" :
+           r == SHOT_NONAME ? "TOO MANY SHOTS" : "COULDN'T SAVE";
+  U.note_warn = r != SHOT_OK;
+  U.note_t = chVTGetSystemTimeX();
+  U.dirty = true;
+}
+#endif
+
 static void dt_touch(int lx, int ly) {
   int x, y;
   dt_touch_to_portrait(lx, ly, &x, &y);
+#ifdef DT_SHOT
+  if (y < DT_STATUS_H && dt_touch_held(700)) { dt_shot(); return; }   // hold the top bar: a screenshot
+#endif
   if (y < DT_STATUS_H && x < DT_W / 2) { dt_help_open(); return; }   // tap the title: help
   if (y >= DT_KEYS_Y) {
     dt_build_model();                              // key layout for this view

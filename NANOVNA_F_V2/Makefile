@@ -12,6 +12,7 @@ BOARD   = FV2
 LD      = link.ld
 ifneq ($(V3),1)
 DEFS   += -DDT_2PORT                # PORT 2 tests (Choke Check, Balun Check, Loss / Gain, Filter Check): F V2 only
+DEFS   += -DDT_SHOT                 # screenshots to the update drive (shot.c): its chip is wired as callsign.txt reads it
 endif
 ifeq ($(REVC),1)
 DEFS   += -DDT_FV2_REVC
@@ -40,7 +41,7 @@ OUT     = build/NanoVNA-FV3_DipStick-$(V3VERSION)
 endif
 
 all: $(OUT).bin
-$(OUT).elf: $(SRCS) callsign.c hw.h rf.h otm8009a_init.h lcd_panels.h $(LD) ../vna_modules/dt_ui.c ../vna_modules/dt_analyzer.c ../vna_modules/dt_twoport.h ../vna_modules/dt_tpengine.c ../vna_modules/dt_screens.h
+$(OUT).elf: $(SRCS) callsign.c shot.c hw.h rf.h otm8009a_init.h lcd_panels.h $(LD) ../vna_modules/dt_ui.c ../vna_modules/dt_analyzer.c ../vna_modules/dt_twoport.h ../vna_modules/dt_tpengine.c ../vna_modules/dt_screens.h
 	@mkdir -p build
 ifneq ($(SMALL),)
 	$(CC) $(CFLAGS) -Os -c dipstick.c -o build/small_dipstick.o

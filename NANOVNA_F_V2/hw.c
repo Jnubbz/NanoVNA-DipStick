@@ -442,7 +442,8 @@ int touch_raw(int *x, int *y) {
 }
 
 /* ---- the update drive's flash chip (16 MB), on the touch panel's wires with its own select PE1.
-   Read (03) is the only command here: DipStick never writes to this chip. ---- */
+   Read (03); and for screenshots (shot.c, which keeps the drive's FAT in order): status (05),
+   write enable (06), 4 KB erase (20) and page program (02), the commands every SPI NOR chip has. ---- */
 static uint8_t sf_byte(uint8_t out) {
   enum { T = 20 };                                /* the pins are set to their slow (2 MHz) drive */
   uint8_t in = 0;
@@ -454,13 +455,36 @@ static uint8_t sf_byte(uint8_t out) {
   }
   return in;
 }
+static void sf_on(void) { PIN_HI(GPIOD, 6); PIN_LO(GPIOB, 3); PIN_LO(GPIOE, 1); }   /* touch panel off the wires, chip selected */
+static void sf_off(void) { PIN_HI(GPIOE, 1); PIN_LO(GPIOB, 5); spin(40); }
+static void sf_cmd(uint8_t c, uint32_t addr) {
+  sf_byte(c); sf_byte((uint8_t)(addr >> 16)); sf_byte((uint8_t)(addr >> 8)); sf_byte((uint8_t)addr);
+}
 void spi_flash_read(uint32_t addr, uint8_t *buf, uint32_t len) {
-  PIN_HI(GPIOD, 6); PIN_LO(GPIOB, 3);             /* touch panel off the wires */
-  PIN_LO(GPIOE, 1);
-  sf_byte(0x03); sf_byte((uint8_t)(addr >> 16)); sf_byte((uint8_t)(addr >> 8)); sf_byte((uint8_t)addr);
+  sf_on(); sf_cmd(0x03, addr);
   while (len--) *buf++ = sf_byte(0);
-  PIN_HI(GPIOE, 1);
-  PIN_LO(GPIOB, 5);
+  sf_off();
+}
+uint8_t spi_flash_status(void) { sf_on(); sf_byte(0x05); uint8_t s = sf_byte(0); sf_off(); return s; }
+/* Wait up to ms for the chip to finish an erase or a program (bit 0 of the status: busy); 0 if it never did */
+static int sf_wait(uint32_t ms) {
+  for (uint32_t t = 0; t < ms * 20; t++) {        /* 50 us steps */
+    if (!(spi_flash_status() & 1)) return 1;
+    udelay(50);
+    if (!(t & 255)) IWDG_KR = 0xAAAA;
+  }
+  return 0;
+}
+static void sf_wren(void) { sf_on(); sf_byte(0x06); sf_off(); }
+int spi_flash_erase4k(uint32_t addr) {             /* to FF; at most 400 ms (W25Q128: 45 typical) */
+  sf_wren(); sf_on(); sf_cmd(0x20, addr); sf_off();
+  return sf_wait(500);
+}
+int spi_flash_program(uint32_t addr, const uint8_t *buf, uint32_t len) {   /* inside one 256-byte page: bits 1 to 0 */
+  sf_wren(); sf_on(); sf_cmd(0x02, addr);
+  while (len--) sf_byte(*buf++);
+  sf_off();
+  return sf_wait(20);
 }
 
 /* ---- flash for settings and calibrations: the second bank's registers, on Rev.C the only bank's ---- */
